@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Tesseract Test</title>
+</head>
+<body>
+  <h1>Tesseract Test</h1>
+  <div id="out"></div>
+  <script src="/tesseract/tesseract.min.js"></script>
+  <script>
+    async function test() {
+      const out = document.getElementById('out');
+      out.innerHTML = 'Starting...<br>';
+      try {
+        const worker = await Tesseract.createWorker('tur', 1, {
+          workerPath: '/tesseract/worker.min.js',
+          corePath: '/tesseract/tesseract-core.wasm.js',
+          langPath: '/tesseract',
+          gzip: false,
+        });
+        out.innerHTML += 'Worker created!<br>';
+        
+        // Create dummy canvas
+        const canvas = document.createElement('canvas');
+        canvas.width = 100;
+        canvas.height = 100;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = 'white';
+        ctx.fillRect(0,0,100,100);
+        ctx.fillStyle = 'black';
+        ctx.font = '20px sans-serif';
+        ctx.fillText('TARİH', 10, 50);
+
+        out.innerHTML += 'Canvas created, recognizing...<br>';
+        
+        const { data } = await worker.recognize(canvas);
+        out.innerHTML += 'Result: ' + data.text + '<br>';
+        
+        await worker.terminate();
+      } catch (err) {
+        out.innerHTML += '<strong style="color:red">Error: ' + err.message + '</strong><br>';
+        console.error(err);
+      }
+    }
+    test();
+  </script>
+</body>
+</html>

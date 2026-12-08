@@ -1,0 +1,48 @@
+{
+  "name": "sube-yonetim-frontend",
+  "version": "1.0.0",
+  "description": "Siber Suçlarla Mücadele Şube Müdürlüğü Yönetim Sistemi",
+  "scripts": {
+    "dev": "vite",
+    "build": "node node_modules/vite/bin/vite.js build",
+    "preview": "vite preview"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "dependencies": {
+    "@ant-design/icons": "^6.3.4",
+    "@tanstack/react-table": "^9.2.4",
+    "@vitejs/plugin-react": "^6.1.1",
+    "antd": "^6.6.5",
+    "axios": "^1.20.0",
+    "dayjs": "^1.11.23",
+    "docx": "^9.11.0",
+    "echarts": "^6.1.0",
+    "echarts-for-react": "^3.0.6",
+    "exceljs": "^4.4.0",
+    "html2canvas": "^1.4.1",
+    "jspdf": "^4.2.1",
+    "jszip": "^3.10.2",
+    "mammoth": "^1.13.0",
+    "pdf2pic": "^3.2.0",
+    "pdfjs-dist": "^6.3.289",
+    "pptxgenjs": "^4.0.1",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "react-router-dom": "^6.30.6",
+    "tesseract.js": "^5.1.1",
+    "utif": "^3.1.0",
+    "vite": "^8.3.1",
+    "xlsx": "^0.18.5",
+    "zustand": "^5.0.15"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.31",
+    "@types/react-dom": "^18.3.7",
+    "@vitejs/plugin-legacy": "^8.2.3",
+    "terser": "^5.51.2",
+    "typescript": "^7.0.2"
+  }
+}

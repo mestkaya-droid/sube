@@ -1,0 +1,11 @@
+/* S3 modülünün Şube Yönetim (koyu tema) içinde okunaklı, izole bir "kart" olarak görünmesi */
+.s3-root.s3-embed {
+  border-radius: 12px;
+  overflow: hidden;
+  min-height: calc(100vh - 140px);
+  color-scheme: light;
+}
+
+.s3-root.s3-embed .sayfa {
+  min-height: calc(100vh - 140px);
+}
