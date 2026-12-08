@@ -12,5 +12,6 @@
   * **Backend:** `aiRoutes.js`, `dbRoutes.js`, `dbMaintenance.js`, `store.js`.
 
 ## Sıradaki Yapılacaklar
-* GitHub üzerinde (private) bir repo oluşturup `origin` olarak bağlamak ve `git push` ile diğer bilgisayarlardan senkron geliştirmeye başlamak.
+* GitHub deposu (`https://github.com/mestkaya-droid/sube.git`) bağlandı.
+* **Not (Yeni PC Kurulumu):** `frontend/public/tesseract/tur.traineddata.gz` (7.69 MB) ağ boyut sınırı nedeniyle `.gitignore` içindedir; yeni bilgisayarda çevrimdışı OCR için bu dosya bir kez kopyalanmalıdır.
 * Sonraki özellik/düzeltme talepleri geldikçe bu dosya güncellenecek.

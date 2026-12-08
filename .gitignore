@@ -28,6 +28,7 @@ data/
 *.pdf
 *.xlsx
 tur.traineddata
+frontend/public/tesseract/tur.traineddata.gz
 *.log
 debug_ocr_output.txt
 ocr_output*.txt
