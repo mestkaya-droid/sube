@@ -2303,6 +2303,7 @@ function parseHaftalikSheet(ws: XLSX.WorkSheet): ABHaftalikDonem[] {
 
     // Bu başlık bloğunun altındaki satırları (bir sonraki tarih başlığına veya en fazla 24 satıra kadar) tara
     let blockEnd = i
+    let hasFormatARows = false
     for (let j = i + 1; j < Math.min(rows.length, i + 24); j++) {
       const r = rows[j]
       if (!Array.isArray(r)) continue
@@ -2369,6 +2370,7 @@ function parseHaftalikSheet(ws: XLSX.WorkSheet): ABHaftalikDonem[] {
       }
 
       if (firstCellNorm === 'yeni gelen' || firstCellNorm === 'gelen' || firstCellNorm === 'biten') {
+        hasFormatARows = true
         const isYeni = firstCellNorm === 'yeni gelen' || firstCellNorm === 'gelen'
         const baseCol = rowLabelCol >= 0 ? rowLabelCol : 0
         const setVal = (yeniKey: keyof ABHaftalikHareket, bitenKey: keyof ABHaftalikHareket, val: number) => {
@@ -2376,31 +2378,47 @@ function parseHaftalikSheet(ws: XLSX.WorkSheet): ABHaftalikDonem[] {
           else hareket[bitenKey] = val
         }
         if (activeColMap) {
+          // Bazı Excel dosyalarında başlık satırındaki "Şahıs" sütunu ile veri satırındaki
+          // "Yeni Gelen / Biten" etiketinin hemen sağındaki ilk sayı sütunu arasında 1 sütun kayma
+          // olabiliyor (ör. başlık 14'te, etiket 12'de ve Şahıs değeri 13'te). Etiket sütununa göre hizala.
+          const firstHeaderCol =
+            activeColMap.sahis !== undefined
+              ? activeColMap.sahis
+              : dataCols.length > 0
+                ? Math.min(...dataCols)
+                : undefined
+          const colOffset =
+            rowLabelCol >= 0 && firstHeaderCol !== undefined
+              ? rowLabelCol + 1 - firstHeaderCol
+              : 0
+          const readCol = (col: number | undefined) =>
+            col !== undefined && col + colOffset >= 0 ? toNum(r[col + colOffset]) : 0
+
           // Şahıs & 📱 MOBİL MATERYAL (Cep telefonu, Sim Kart, Cep telefonundan sonra gelen H. Kartı, Tablet)
-          if (activeColMap.sahis !== undefined) setVal('yeni_sahis', 'biten_sahis', toNum(r[activeColMap.sahis]))
-          if (activeColMap.cep !== undefined) setVal('yeni_cep_telefonu', 'biten_cep_telefonu', toNum(r[activeColMap.cep]))
-          if (activeColMap.sim !== undefined) setVal('yeni_sim_kart', 'biten_sim_kart', toNum(r[activeColMap.sim]))
-          if (activeColMap.mobil_hafiza !== undefined) setVal('yeni_mobil_hafiza', 'biten_mobil_hafiza', toNum(r[activeColMap.mobil_hafiza]))
-          if (activeColMap.tablet !== undefined) setVal('yeni_tablet', 'biten_tablet', toNum(r[activeColMap.tablet]))
+          if (activeColMap.sahis !== undefined) setVal('yeni_sahis', 'biten_sahis', readCol(activeColMap.sahis))
+          if (activeColMap.cep !== undefined) setVal('yeni_cep_telefonu', 'biten_cep_telefonu', readCol(activeColMap.cep))
+          if (activeColMap.sim !== undefined) setVal('yeni_sim_kart', 'biten_sim_kart', readCol(activeColMap.sim))
+          if (activeColMap.mobil_hafiza !== undefined) setVal('yeni_mobil_hafiza', 'biten_mobil_hafiza', readCol(activeColMap.mobil_hafiza))
+          if (activeColMap.tablet !== undefined) setVal('yeni_tablet', 'biten_tablet', readCol(activeColMap.tablet))
 
           // 💻 VERİ MATERYAL (PC ve HDD + sonrasında gelen Flash Disk, Hafıza Kartı, Fotoğraf/Mp3/DVR/Diğer)
           if (activeColMap.pcCols.length > 0) {
-            const pcSum = activeColMap.pcCols.reduce((acc, col) => acc + toNum(r[col]), 0)
+            const pcSum = activeColMap.pcCols.reduce((acc, col) => acc + readCol(col), 0)
             setVal('yeni_pc_hdd', 'biten_pc_hdd', pcSum)
           } else if (activeColMap.pc_hdd !== undefined) {
-            setVal('yeni_pc_hdd', 'biten_pc_hdd', toNum(r[activeColMap.pc_hdd]))
+            setVal('yeni_pc_hdd', 'biten_pc_hdd', readCol(activeColMap.pc_hdd))
           }
-          if (activeColMap.flash !== undefined) setVal('yeni_flash_disk', 'biten_flash_disk', toNum(r[activeColMap.flash]))
-          if (activeColMap.veri_hafiza !== undefined) setVal('yeni_veri_hafiza', 'biten_veri_hafiza', toNum(r[activeColMap.veri_hafiza]))
+          if (activeColMap.flash !== undefined) setVal('yeni_flash_disk', 'biten_flash_disk', readCol(activeColMap.flash))
+          if (activeColMap.veri_hafiza !== undefined) setVal('yeni_veri_hafiza', 'biten_veri_hafiza', readCol(activeColMap.veri_hafiza))
           if (activeColMap.digerCols.length > 0) {
-            const digerSum = activeColMap.digerCols.reduce((acc, col) => acc + toNum(r[col]), 0)
+            const digerSum = activeColMap.digerCols.reduce((acc, col) => acc + readCol(col), 0)
             setVal('yeni_diger_veri', 'biten_diger_veri', digerSum)
           } else if (activeColMap.diger !== undefined) {
-            setVal('yeni_diger_veri', 'biten_diger_veri', toNum(r[activeColMap.diger]))
+            setVal('yeni_diger_veri', 'biten_diger_veri', readCol(activeColMap.diger))
           }
 
           if (activeColMap.gbCols.length > 0) {
-            const gbSum = activeColMap.gbCols.reduce((acc, col) => acc + toNum(r[col]), 0)
+            const gbSum = activeColMap.gbCols.reduce((acc, col) => acc + readCol(col), 0)
             if (isYeni) blockYeniGelenGb += gbSum
             else blockIncelenenGb += gbSum
           }
@@ -2419,34 +2437,39 @@ function parseHaftalikSheet(ws: XLSX.WorkSheet): ABHaftalikDonem[] {
       }
 
       // FORMAT B (Dikey Tablo — Sistemimizin exportABKurumsalExcel çıktısı: Sol A-D Kümülatif, Sağ F-H Biten/Yeni Gelen)
-      const leftLbl = normTr(r[0])
-      if (leftLbl) {
-        const bVal = toNum(r[1])
-        const bekVal = toNum(r[2])
-        if (leftLbl.includes('cep telefonu')) { cumMobilBiten.cep_telefonu = bVal; cumMobilBek.cep_telefonu = bekVal; hasLeftCum = true }
-        else if (leftLbl.includes('sim kart')) { cumMobilBiten.sim_kart = bVal; cumMobilBek.sim_kart = bekVal; hasLeftCum = true }
-        else if (leftLbl.includes('hafiza') && leftLbl.includes('mobil')) { cumMobilBiten.mobil_hafiza_karti = bVal; cumMobilBek.mobil_hafiza_karti = bekVal; hasLeftCum = true }
-        else if (leftLbl === 'tablet') { cumMobilBiten.tablet = bVal; cumMobilBek.tablet = bekVal; hasLeftCum = true }
-        else if (leftLbl.includes('bilgisayar') || leftLbl.includes('harddisk')) { cumVeriBiten.pc_hdd = bVal; cumVeriBek.pc_hdd = bekVal; hasLeftCum = true }
-        else if (leftLbl.includes('flash')) { cumVeriBiten.flash_disk = bVal; cumVeriBek.flash_disk = bekVal; hasLeftCum = true }
-        else if (leftLbl.includes('hafiza') && leftLbl.includes('veri')) { cumVeriBiten.veri_hafiza_karti = bVal; cumVeriBek.veri_hafiza_karti = bekVal; hasLeftCum = true }
-        else if (leftLbl.includes('dvd') || leftLbl.includes('dvr')) { cumVeriBiten.diger_veri = bVal; cumVeriBek.diger_veri = bekVal; hasLeftCum = true }
-        else if (leftLbl.includes('genel sahis')) { cumBitenSahis = bVal; cumBekSahis = bekVal; hasLeftCum = true }
-      }
+      // Format A (yatay tablo) satırları zaten okunduysa veya bir sonraki dönemin sol "MOBİL/VERİ" başlık satırındaysak Format B'yi çalıştırma.
+      if (!hasFormatARows && !activeColMap) {
+        const leftLbl = normTr(r[0])
+        if (leftLbl) {
+          const bVal = toNum(r[1])
+          const bekVal = toNum(r[2])
+          if (leftLbl.includes('cep telefonu')) { cumMobilBiten.cep_telefonu = bVal; cumMobilBek.cep_telefonu = bekVal; hasLeftCum = true }
+          else if (leftLbl.includes('sim kart')) { cumMobilBiten.sim_kart = bVal; cumMobilBek.sim_kart = bekVal; hasLeftCum = true }
+          else if (leftLbl.includes('hafiza') && leftLbl.includes('mobil')) { cumMobilBiten.mobil_hafiza_karti = bVal; cumMobilBek.mobil_hafiza_karti = bekVal; hasLeftCum = true }
+          else if (leftLbl === 'tablet') { cumMobilBiten.tablet = bVal; cumMobilBek.tablet = bekVal; hasLeftCum = true }
+          else if (leftLbl.includes('bilgisayar') || leftLbl.includes('harddisk')) { cumVeriBiten.pc_hdd = bVal; cumVeriBek.pc_hdd = bekVal; hasLeftCum = true }
+          else if (leftLbl.includes('flash')) { cumVeriBiten.flash_disk = bVal; cumVeriBek.flash_disk = bekVal; hasLeftCum = true }
+          else if (leftLbl.includes('hafiza') && leftLbl.includes('veri')) { cumVeriBiten.veri_hafiza_karti = bVal; cumVeriBek.veri_hafiza_karti = bekVal; hasLeftCum = true }
+          else if (leftLbl.includes('dvd') || leftLbl.includes('dvr')) { cumVeriBiten.diger_veri = bVal; cumVeriBek.diger_veri = bekVal; hasLeftCum = true }
+          else if (leftLbl.includes('genel sahis')) { cumBitenSahis = bVal; cumBekSahis = bekVal; hasLeftCum = true }
+        }
 
-      const rightLbl = normTr(r[5])
-      if (rightLbl) {
-        const rb = toNum(r[6])
-        const ry = toNum(r[7])
-        if (rightLbl.includes('sahis')) { hareket.biten_sahis = rb; hareket.yeni_sahis = ry }
-        else if (rightLbl.includes('cep telefonu')) { hareket.biten_cep_telefonu = rb; hareket.yeni_cep_telefonu = ry }
-        else if (rightLbl.includes('sim kart')) { hareket.biten_sim_kart = rb; hareket.yeni_sim_kart = ry }
-        else if (rightLbl.includes('hafiza') && rightLbl.includes('mobil')) { hareket.biten_mobil_hafiza = rb; hareket.yeni_mobil_hafiza = ry }
-        else if (rightLbl === 'tablet') { hareket.biten_tablet = rb; hareket.yeni_tablet = ry }
-        else if (rightLbl.includes('bilgisayar') || rightLbl.includes('harddisk')) { hareket.biten_pc_hdd = rb; hareket.yeni_pc_hdd = ry }
-        else if (rightLbl.includes('flash')) { hareket.biten_flash_disk = rb; hareket.yeni_flash_disk = ry }
-        else if (rightLbl.includes('hafiza') && rightLbl.includes('veri')) { hareket.biten_veri_hafiza = rb; hareket.yeni_veri_hafiza = ry }
-        else if (rightLbl.includes('dvd') || rightLbl.includes('dvr')) { hareket.biten_diger_veri = rb; hareket.yeni_diger_veri = ry }
+        const rightLbl = normTr(r[5])
+        const col1Norm = normTr(r[1])
+        const col6Norm = normTr(r[6])
+        if (rightLbl && col1Norm !== 'mobil' && col1Norm !== 'veri' && col6Norm !== 'toplam') {
+          const rb = toNum(r[6])
+          const ry = toNum(r[7])
+          if (rightLbl.includes('sahis')) { hareket.biten_sahis = rb; hareket.yeni_sahis = ry }
+          else if (rightLbl.includes('cep telefonu')) { hareket.biten_cep_telefonu = rb; hareket.yeni_cep_telefonu = ry }
+          else if (rightLbl.includes('sim kart')) { hareket.biten_sim_kart = rb; hareket.yeni_sim_kart = ry }
+          else if (rightLbl.includes('hafiza') && rightLbl.includes('mobil')) { hareket.biten_mobil_hafiza = rb; hareket.yeni_mobil_hafiza = ry }
+          else if (rightLbl === 'tablet') { hareket.biten_tablet = rb; hareket.yeni_tablet = ry }
+          else if (rightLbl.includes('bilgisayar') || rightLbl.includes('harddisk')) { hareket.biten_pc_hdd = rb; hareket.yeni_pc_hdd = ry }
+          else if (rightLbl.includes('flash')) { hareket.biten_flash_disk = rb; hareket.yeni_flash_disk = ry }
+          else if (rightLbl.includes('hafiza') && rightLbl.includes('veri')) { hareket.biten_veri_hafiza = rb; hareket.yeni_veri_hafiza = ry }
+          else if (rightLbl.includes('dvd') || rightLbl.includes('dvr')) { hareket.biten_diger_veri = rb; hareket.yeni_diger_veri = ry }
+        }
       }
     }
 

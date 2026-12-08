@@ -1242,7 +1242,13 @@ export default function ABHaftalikIstatistik() {
                 <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13 }}>
                   <span>Sonraki Haftaya Devreden Bekleyen Materyal:</span>
                   <b style={{ color: '#fa8c16', fontSize: 15 }}>
-                    {formatNumberTr(activePeriod.genel_toplam.bekleyen_materyal)} ({activePeriod.genel_toplam.bekleyen_sahis} Şahıs)
+                    {formatNumberTr(activePeriod.genel_toplam.bekleyen_materyal)}
+                  </b>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13 }}>
+                  <span>Sonraki Haftaya Devreden Bekleyen Şahıs:</span>
+                  <b style={{ color: '#fa8c16', fontSize: 15 }}>
+                    {formatNumberTr(activePeriod.genel_toplam.bekleyen_sahis)}
                   </b>
                 </div>
                 {(activePeriod.alt_ozet?.imaji_alinan !== null ||
