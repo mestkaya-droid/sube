@@ -20,6 +20,7 @@ import {
   LogoutOutlined,
   TeamOutlined,
   ExperimentOutlined,
+  AuditOutlined,
 } from '@ant-design/icons'
 import { useAuthStore, useThemeStore, useUIStore, useUsersStore, isUserAdmin, getUserAllowedBureaus } from '../../store'
 import { BUREAUS } from '../../constants'
@@ -125,6 +126,16 @@ const navItems: NavItem[] = [
     ],
   },
   {
+    key: 'ai',
+    icon: <AuditOutlined style={{ color: '#52c41a' }} />,
+    label: '⚖️ AI — Adli İşlemler Büro',
+    children: [
+      { key: 'ai-aranan-sahislar', path: '/ai/aranan-sahislar', label: 'Aranan Şahıslar' },
+      { key: 'ai-alinan-ifadeler', path: '/ai/alinan-ifadeler', label: 'Alınan İfadeler' },
+      { key: 'ai-siberay', path: '/ai/siberay', label: 'SİBERAY' },
+    ],
+  },
+  {
     key: 'bureaus',
     icon: <TeamOutlined />,
     label: 'Diğer Bürolar',
@@ -134,7 +145,6 @@ const navItems: NavItem[] = [
       { key: 'bureau-s4', path: '/bureau/s4', label: '🟣 S4 — Suç Gelirleri' },
       { key: 'bureau-s5', path: '/bureau/s5', label: '🔴 S5 — Bilişim Suç.' },
       { key: 'bureau-tod', path: '/bureau/tod', label: '⚙️ TOD — Teknik Des.' },
-      { key: 'bureau-ai', path: '/bureau/ai', label: '⚖️ AI — Adli İşlemler' },
     ],
   },
   {
@@ -358,9 +368,12 @@ export default function AppLayout() {
         // AB menüsü: sadece AB bürosunda olanlar veya ek AB yetkisi verilenler görebilir
         if (item.key === 'ab') return allowedBureaus.includes('AB')
 
-        // Diğer Bürolar (S1, S2, S4, S5, TOD, AI): kullanıcının bu bürolardan en az birine yetkisi varsa göster
+        // AI menüsü: sadece AI bürosunda olanlar veya ek AI yetkisi verilenler görebilir
+        if (item.key === 'ai') return allowedBureaus.includes('AI')
+
+        // Diğer Bürolar (S1, S2, S4, S5, TOD): kullanıcının bu bürolardan en az birine yetkisi varsa göster
         if (item.key === 'bureaus') {
-          const otherCodes = ['S1', 'S2', 'S4', 'S5', 'TOD', 'AI']
+          const otherCodes = ['S1', 'S2', 'S4', 'S5', 'TOD']
           return otherCodes.some(code => allowedBureaus.includes(code))
         }
 

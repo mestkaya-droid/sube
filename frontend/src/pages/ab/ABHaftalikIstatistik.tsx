@@ -21,6 +21,7 @@ import {
   Spin,
   Empty,
   Collapse,
+  Segmented,
   message,
 } from 'antd'
 import {
@@ -67,6 +68,7 @@ import {
   createEmptyBoyutGb,
   createEmptyHareket,
   createEmptyYilAylikTablo,
+  ensureMonthlyABExcelBackup,
   exportABKurumsalExcel,
   formatNumberTr,
   loadABAllData,
@@ -95,6 +97,8 @@ export default function ABHaftalikIstatistik() {
   // Filtreler & Seçili Dönem
   const [yilFilter, setYilFilter] = useState<string>('TUMU')
   const [ayFilter, setAyFilter] = useState<string>('TUMU')
+  const [dateRange, setDateRange] = useState<[dayjs.Dayjs | null, dayjs.Dayjs | null] | null>(null)
+  const [gorunumModu, setGorunumModu] = useState<'haftalik' | 'aylik' | 'tarih_araligi'>('haftalik')
   const [searchText, setSearchText] = useState<string>('')
   const [selectedPeriodId, setSelectedPeriodId] = useState<string>('')
 
@@ -123,6 +127,12 @@ export default function ABHaftalikIstatistik() {
           prev && res.haftaliklar.some((w) => w.id === prev) ? prev : res.haftaliklar[0].id
         )
       }
+      void ensureMonthlyABExcelBackup({
+        dosyalar: res.dosyalar,
+        haftaliklar: res.haftaliklar,
+        aylikTablolar: res.aylikTablolar,
+        yillikTablo: res.yillikTablo,
+      })
     } finally {
       setLoading(false)
     }
@@ -140,18 +150,37 @@ export default function ABHaftalikIstatistik() {
     return Array.from(s).sort((a, b) => b - a)
   }, [haftaliklar])
 
+  const weekMatchesDateRange = useCallback(
+    (w: ABHaftalikDonem, range: [dayjs.Dayjs | null, dayjs.Dayjs | null] | null) => {
+      if (!range || !range[0] || !range[1]) return true
+      const rStart = range[0].startOf('day').valueOf()
+      const rEnd = range[1].endOf('day').valueOf()
+      const wStart = parseTrDateMs(w.baslangic_tarihi)
+      const wEnd = parseTrDateMs(w.bitis_tarihi) || wStart
+      if (!wEnd) return false
+      if (range[0].isSame(range[1], 'day')) {
+        return wStart <= rStart && wEnd >= rStart
+      }
+      return wEnd > rStart && wEnd <= rEnd
+    },
+    []
+  )
+
   const filteredWeeks = useMemo(() => {
     const q = searchText.trim().toLocaleLowerCase('tr-TR')
     return haftaliklar.filter((w) => {
       if (yilFilter !== 'TUMU' && String(w.yil) !== yilFilter) return false
       if (ayFilter !== 'TUMU' && String(w.ay) !== ayFilter) return false
+      if (dateRange && dateRange[0] && dateRange[1] && !weekMatchesDateRange(w, dateRange)) {
+        return false
+      }
       if (q) {
         const hay = `${w.donem_etiketi} ${w.not || ''}`.toLocaleLowerCase('tr-TR')
         if (!hay.includes(q)) return false
       }
       return true
     })
-  }, [haftaliklar, yilFilter, ayFilter, searchText])
+  }, [haftaliklar, yilFilter, ayFilter, dateRange, weekMatchesDateRange, searchText])
 
   const activePeriod = useMemo(() => {
     return (
@@ -181,6 +210,132 @@ export default function ABHaftalikIstatistik() {
     () => (chronoWeeks.length > 0 ? chronoWeeks[chronoWeeks.length - 1] : null),
     [chronoWeeks]
   )
+
+  const availableMonths = useMemo(() => {
+    const seen = new Set<string>()
+    const list: { yil: number; ay: number }[] = []
+    chronoWeeks.forEach((w) => {
+      const y = Number(w.yil)
+      const m = Number(w.ay)
+      if (!y || !m) return
+      const key = `${y}-${m}`
+      if (!seen.has(key)) {
+        seen.add(key)
+        list.push({ yil: y, ay: m })
+      }
+    })
+    return list
+  }, [chronoWeeks])
+
+  const buildAggregatedPeriod = useCallback(
+    (weeks: ABHaftalikDonem[], id: string, noteText: string, customLabel?: string): ABHaftalikDonem => {
+      const firstW = weeks[0]
+      const lastW = weeks[weeks.length - 1]
+      const sumHareket = createEmptyHareket()
+      let hasBoyut = false
+      const sumBoyut = createEmptyBoyutGb()
+      let sumTamamlanan = 0
+
+      weeks.forEach((w) => {
+        const h = w.hareket || createEmptyHareket()
+        ;(Object.keys(sumHareket) as (keyof ABHaftalikHareket)[]).forEach((k) => {
+          sumHareket[k] += toNum(h[k])
+        })
+        sumTamamlanan += w.alt_ozet?.islemi_tamamlanan ?? calcHareketBitenMateryal(h)
+        if (w.boyut_gb) {
+          hasBoyut = true
+          sumBoyut.toplam_incelenen_gb += toNum(w.boyut_gb.toplam_incelenen_gb)
+          sumBoyut.yeni_gelen_gb += toNum(w.boyut_gb.yeni_gelen_gb)
+          sumBoyut.imaj_mobil_gb += toNum(w.boyut_gb.imaj_mobil_gb)
+          sumBoyut.imaj_hdd_diger_gb += toNum(w.boyut_gb.imaj_hdd_diger_gb)
+        }
+      })
+
+      return {
+        ...lastW,
+        id,
+        baslangic_tarihi: firstW.baslangic_tarihi,
+        bitis_tarihi: lastW.bitis_tarihi,
+        donem_etiketi:
+          customLabel ||
+          (weeks.length === 1
+            ? firstW.donem_etiketi
+            : `${firstW.baslangic_tarihi} - ${lastW.bitis_tarihi}`),
+        not: noteText,
+        hareket: sumHareket,
+        alt_ozet: {
+          islemi_tamamlanan: sumTamamlanan,
+          imaji_alinan: lastW.alt_ozet?.imaji_alinan ?? null,
+          imaji_alinmayan: lastW.alt_ozet?.imaji_alinmayan ?? null,
+        },
+        ...(hasBoyut ? { boyut_gb: sumBoyut } : {}),
+      }
+    },
+    []
+  )
+
+  const monthlySummary = useMemo(() => {
+    if (gorunumModu !== 'aylik' || ayFilter === 'TUMU') return null
+    const targetAy = Number(ayFilter)
+    const targetYil =
+      yilFilter !== 'TUMU'
+        ? Number(yilFilter)
+        : Number(activePeriod?.yil || filteredWeeks[0]?.yil || availableYears[0] || 0)
+    if (!targetYil || !targetAy) return null
+
+    const monthWeeks = chronoWeeks.filter(
+      (w) => Number(w.yil) === targetYil && Number(w.ay) === targetAy
+    )
+    if (monthWeeks.length === 0) return null
+
+    const ayAdi = AB_AY_ISIMLERI[targetAy - 1] || `${targetAy}. Ay`
+    const period = buildAggregatedPeriod(
+      monthWeeks,
+      `monthly_${targetYil}_${targetAy}`,
+      `${ayAdi} ${targetYil} (${monthWeeks.length} Haftalık Toplam)`
+    )
+
+    return {
+      period,
+      weekCount: monthWeeks.length,
+      yil: targetYil,
+      ay: targetAy,
+    }
+  }, [gorunumModu, ayFilter, yilFilter, activePeriod, filteredWeeks, availableYears, chronoWeeks, buildAggregatedPeriod])
+
+  const rangeSummary = useMemo(() => {
+    if (gorunumModu !== 'tarih_araligi' || !dateRange || !dateRange[0] || !dateRange[1]) return null
+    const rangeWeeks = chronoWeeks.filter((w) => weekMatchesDateRange(w, dateRange))
+    if (rangeWeeks.length === 0) return null
+    const rStartStr = dateRange[0].format('DD.MM.YYYY')
+    const rEndStr = dateRange[1].format('DD.MM.YYYY')
+    const period = buildAggregatedPeriod(
+      rangeWeeks,
+      `range_${rStartStr}_${rEndStr}`,
+      `Seçili Tarih Aralığı (${rangeWeeks.length} Haftalık Toplam)`
+    )
+    return {
+      period,
+      weekCount: rangeWeeks.length,
+      rStartStr,
+      rEndStr,
+    }
+  }, [gorunumModu, dateRange, chronoWeeks, weekMatchesDateRange, buildAggregatedPeriod])
+
+  const isMonthlyView = Boolean(gorunumModu === 'aylik' && monthlySummary)
+  const isRangeView = Boolean(gorunumModu === 'tarih_araligi' && rangeSummary)
+  const isAggregatedView = isMonthlyView || isRangeView
+  const displayPeriod = isRangeView && rangeSummary
+    ? rangeSummary.period
+    : isMonthlyView && monthlySummary
+      ? monthlySummary.period
+      : activePeriod
+  const activeMonthIdx = useMemo(() => {
+    if (!monthlySummary) return -1
+    return availableMonths.findIndex(
+      (m) => m.yil === monthlySummary.yil && m.ay === monthlySummary.ay
+    )
+  }, [availableMonths, monthlySummary])
 
   const hasNegativeLatestBekleyen = useMemo(() => {
     if (!latestChronoPeriod) return false
@@ -864,7 +1019,8 @@ export default function ABHaftalikIstatistik() {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       {/* Üst Araç Çubuğu */}
-      <Card size="small">
+      <Card size="small" styles={{ body: { padding: '10px 14px' } }}>
+        {/* Üst Satır: Dönem Özeti / Görünüm Modu (Sol) + İşlem Butonları (Sağ) */}
         <div
           style={{
             display: 'flex',
@@ -872,50 +1028,49 @@ export default function ABHaftalikIstatistik() {
             justifyContent: 'space-between',
             alignItems: 'center',
             gap: 10,
+            paddingBottom: 10,
+            borderBottom: `1px solid ${tc.border}`,
           }}
         >
-          <Space wrap>
-            <Select
-              value={yilFilter}
-              onChange={(v) => {
-                setYilFilter(v)
-                setSelectedPeriodId('')
-              }}
-              style={{ width: 135 }}
-              options={[
-                { value: 'TUMU', label: 'Tüm Yıllar' },
-                ...availableYears.map((y) => ({ value: String(y), label: `${y} Yılı` })),
-              ]}
-            />
-            <Select
-              value={ayFilter}
-              onChange={(v) => {
-                setAyFilter(v)
-                setSelectedPeriodId('')
-              }}
-              style={{ width: 155 }}
-              options={[
-                { value: 'TUMU', label: 'Tüm Aylar' },
-                ...AB_AY_ISIMLERI.map((ad, idx) => ({
-                  value: String(idx + 1),
-                  label: `${idx + 1}. Ay (${ad})`,
-                })),
-              ]}
-            />
-            <Input
-              allowClear
-              placeholder="Tarih aralığı veya not ara..."
-              prefix={<SearchOutlined />}
-              value={searchText}
-              onChange={(e) => setSearchText(e.target.value)}
-              style={{ width: 230 }}
-            />
-            <Tag color="cyan" style={{ padding: '4px 10px' }}>
+          <Space size={8} wrap align="center">
+            <Tag color="cyan" style={{ margin: 0, padding: '4px 10px', fontSize: 13 }}>
               Toplam Dönem: <b>{filteredWeeks.length}</b>
             </Tag>
+            {(ayFilter !== 'TUMU' || (dateRange && dateRange[0] && dateRange[1])) && (
+              <Segmented
+                size="small"
+                value={gorunumModu === 'haftalik' ? 'haftalik' : dateRange && dateRange[0] && dateRange[1] ? 'tarih_araligi' : 'aylik'}
+                onChange={(v) => setGorunumModu(v as 'haftalik' | 'aylik' | 'tarih_araligi')}
+                options={[
+                  ...(dateRange && dateRange[0] && dateRange[1]
+                    ? [{ label: 'Tarih Aralığı', value: 'tarih_araligi' }]
+                    : []),
+                  ...(ayFilter !== 'TUMU'
+                    ? [{ label: '1 Aylık Özet', value: 'aylik' }]
+                    : []),
+                  { label: 'Haftalık', value: 'haftalik' },
+                ]}
+              />
+            )}
+            {(yilFilter !== 'TUMU' || ayFilter !== 'TUMU' || dateRange || searchText) && (
+              <Button
+                size="small"
+                type="text"
+                onClick={() => {
+                  setYilFilter('TUMU')
+                  setAyFilter('TUMU')
+                  setDateRange(null)
+                  setSearchText('')
+                  setSelectedPeriodId('')
+                  setGorunumModu('haftalik')
+                }}
+              >
+                Filtreleri Temizle
+              </Button>
+            )}
           </Space>
 
-          <Space wrap>
+          <Space size={8} wrap>
             {admin && (
               <Button
                 danger
@@ -950,10 +1105,76 @@ export default function ABHaftalikIstatistik() {
             </Button>
           </Space>
         </div>
+
+        {/* Alt Satır: Filtre Kontrolleri */}
+        <div
+          style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            gap: 8,
+            paddingTop: 10,
+          }}
+        >
+          <Select
+            value={yilFilter}
+            onChange={(v) => {
+              setYilFilter(v)
+              setSelectedPeriodId('')
+            }}
+            style={{ width: 125 }}
+            options={[
+              { value: 'TUMU', label: 'Tüm Yıllar' },
+              ...availableYears.map((y) => ({ value: String(y), label: `${y} Yılı` })),
+            ]}
+          />
+          <Select
+            value={ayFilter}
+            onChange={(v) => {
+              setAyFilter(v)
+              setDateRange(null)
+              setSelectedPeriodId('')
+              setGorunumModu(v !== 'TUMU' ? 'aylik' : 'haftalik')
+            }}
+            style={{ width: 150 }}
+            options={[
+              { value: 'TUMU', label: 'Tüm Aylar' },
+              ...AB_AY_ISIMLERI.map((ad, idx) => ({
+                value: String(idx + 1),
+                label: `${idx + 1}. Ay (${ad})`,
+              })),
+            ]}
+          />
+          <DatePicker.RangePicker
+            allowClear
+            format="DD.MM.YYYY"
+            placeholder={['Başlangıç', 'Bitiş']}
+            value={dateRange}
+            onChange={(vals) => {
+              const nextRange = vals as [dayjs.Dayjs | null, dayjs.Dayjs | null] | null
+              setDateRange(nextRange)
+              setSelectedPeriodId('')
+              if (nextRange && nextRange[0] && nextRange[1]) {
+                setGorunumModu('tarih_araligi')
+              } else {
+                setGorunumModu(ayFilter !== 'TUMU' ? 'aylik' : 'haftalik')
+              }
+            }}
+            style={{ width: 235 }}
+          />
+          <Input
+            allowClear
+            placeholder="Tarih aralığı veya not ara..."
+            prefix={<SearchOutlined />}
+            value={searchText}
+            onChange={(e) => setSearchText(e.target.value)}
+            style={{ flex: '1 1 200px', minWidth: 180, maxWidth: 320 }}
+          />
+        </div>
       </Card>
 
       {/* Seçili Haftalık Dönem Kurumsal 4 Bölmeli Görünüm (Excel Birebir Şablonu) */}
-      {!activePeriod && (
+      {!displayPeriod && (
         <Card size="small">
           <Empty description="Henüz haftalık istatistik dönemi girilmedi. İlk dönemi ekleyerek başlayabilirsiniz.">
             <Button
@@ -967,58 +1188,134 @@ export default function ABHaftalikIstatistik() {
           </Empty>
         </Card>
       )}
-      {activePeriod && (
+      {displayPeriod && (
         <Card
           size="small"
-          style={{ borderTop: '3px solid #13c2c2' }}
+          style={{ borderTop: isRangeView ? '3px solid #1677ff' : isMonthlyView ? '3px solid #722ed1' : '3px solid #13c2c2' }}
           title={
             <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10 }}>
               <span style={{ fontWeight: 700, fontSize: 15 }}>
-                📅 {activePeriod.donem_etiketi} — Haftalık Kümülatif İstatistik Kartı
+                📅 {displayPeriod.donem_etiketi} — {isRangeView ? 'Tarih Aralığı Kümülatif İstatistik Kartı' : isMonthlyView ? 'Aylık Kümülatif İstatistik Kartı' : 'Haftalık Kümülatif İstatistik Kartı'}
               </span>
-              <Tag color="geekblue">{activePeriod.yil} / {activePeriod.ay}. Ay</Tag>
-              {activePeriod.not && (
+              {!isRangeView && (
+                <Tag color="geekblue">{displayPeriod.yil} / {displayPeriod.ay}. Ay</Tag>
+              )}
+              {isRangeView && rangeSummary && (
+                <Tag color="blue" style={{ fontWeight: 700 }}>
+                  Tarih Aralığı ({rangeSummary.weekCount} Hafta)
+                </Tag>
+              )}
+              {isMonthlyView && monthlySummary && (
+                <Tag color="purple" style={{ fontWeight: 700 }}>
+                  1 Aylık Özet ({monthlySummary.weekCount} Hafta)
+                </Tag>
+              )}
+              {displayPeriod.not && (
                 <Tag color="gold" style={{ fontWeight: 700 }}>
-                  📌 {activePeriod.not}
+                  📌 {displayPeriod.not}
                 </Tag>
               )}
             </div>
           }
           extra={
-            <Space size={6}>
-              <Tooltip title="Daha Eski Dönem">
+            isRangeView ? (
+              <Space size={6}>
                 <Button
                   size="small"
-                  icon={<LeftOutlined />}
-                  disabled={activeIdxInFiltered < 0 || activeIdxInFiltered >= filteredWeeks.length - 1}
-                  onClick={() => {
-                    const nextP = filteredWeeks[activeIdxInFiltered + 1]
-                    if (nextP) setSelectedPeriodId(nextP.id)
-                  }}
+                  onClick={() => setGorunumModu('haftalik')}
                 >
-                  Önceki Hafta
+                  Haftalığa Geç
                 </Button>
-              </Tooltip>
-              <Tooltip title="Daha Yeni Dönem">
                 <Button
                   size="small"
-                  disabled={activeIdxInFiltered <= 0}
                   onClick={() => {
-                    const prevP = filteredWeeks[activeIdxInFiltered - 1]
-                    if (prevP) setSelectedPeriodId(prevP.id)
+                    setDateRange(null)
+                    setGorunumModu(ayFilter !== 'TUMU' ? 'aylik' : 'haftalik')
                   }}
                 >
-                  Sonraki Hafta <RightOutlined />
+                  Tarihi Temizle
                 </Button>
-              </Tooltip>
-              <Button
-                size="small"
-                icon={<EditOutlined />}
-                onClick={() => openEditPeriodModal(activePeriod)}
-              >
-                Düzenle
-              </Button>
-            </Space>
+              </Space>
+            ) : isMonthlyView ? (
+              <Space size={6}>
+                <Tooltip title="Önceki Ay">
+                  <Button
+                    size="small"
+                    icon={<LeftOutlined />}
+                    disabled={activeMonthIdx <= 0}
+                    onClick={() => {
+                      const prevM = availableMonths[activeMonthIdx - 1]
+                      if (prevM) {
+                        setYilFilter(String(prevM.yil))
+                        setAyFilter(String(prevM.ay))
+                        setSelectedPeriodId('')
+                      }
+                    }}
+                  >
+                    Önceki Ay
+                  </Button>
+                </Tooltip>
+                <Tooltip title="Sonraki Ay">
+                  <Button
+                    size="small"
+                    disabled={activeMonthIdx < 0 || activeMonthIdx >= availableMonths.length - 1}
+                    onClick={() => {
+                      const nextM = availableMonths[activeMonthIdx + 1]
+                      if (nextM) {
+                        setYilFilter(String(nextM.yil))
+                        setAyFilter(String(nextM.ay))
+                        setSelectedPeriodId('')
+                      }
+                    }}
+                  >
+                    Sonraki Ay <RightOutlined />
+                  </Button>
+                </Tooltip>
+                <Button
+                  size="small"
+                  onClick={() => setGorunumModu('haftalik')}
+                >
+                  Haftalığa Geç
+                </Button>
+              </Space>
+            ) : (
+              <Space size={6}>
+                <Tooltip title="Daha Eski Dönem">
+                  <Button
+                    size="small"
+                    icon={<LeftOutlined />}
+                    disabled={activeIdxInFiltered < 0 || activeIdxInFiltered >= filteredWeeks.length - 1}
+                    onClick={() => {
+                      const nextP = filteredWeeks[activeIdxInFiltered + 1]
+                      if (nextP) setSelectedPeriodId(nextP.id)
+                    }}
+                  >
+                    Önceki Hafta
+                  </Button>
+                </Tooltip>
+                <Tooltip title="Daha Yeni Dönem">
+                  <Button
+                    size="small"
+                    disabled={activeIdxInFiltered <= 0}
+                    onClick={() => {
+                      const prevP = filteredWeeks[activeIdxInFiltered - 1]
+                      if (prevP) setSelectedPeriodId(prevP.id)
+                    }}
+                  >
+                    Sonraki Hafta <RightOutlined />
+                  </Button>
+                </Tooltip>
+                {activePeriod && (
+                  <Button
+                    size="small"
+                    icon={<EditOutlined />}
+                    onClick={() => openEditPeriodModal(activePeriod)}
+                  >
+                    Düzenle
+                  </Button>
+                )}
+              </Space>
+            )
           }
         >
           <Row gutter={[16, 16]}>
@@ -1041,10 +1338,10 @@ export default function ABHaftalikIstatistik() {
                 </thead>
                 <tbody>
                   {[
-                    ['Cep Telefonu', activePeriod.mobil.biten.cep_telefonu, activePeriod.mobil.bekleyen.cep_telefonu],
-                    ['SİM Kart', activePeriod.mobil.biten.sim_kart, activePeriod.mobil.bekleyen.sim_kart],
-                    ['Hafıza Kartı (Mobil)', activePeriod.mobil.biten.mobil_hafiza_karti, activePeriod.mobil.bekleyen.mobil_hafiza_karti],
-                    ['Tablet', activePeriod.mobil.biten.tablet, activePeriod.mobil.bekleyen.tablet],
+                    ['Cep Telefonu', displayPeriod.mobil.biten.cep_telefonu, displayPeriod.mobil.bekleyen.cep_telefonu],
+                    ['SİM Kart', displayPeriod.mobil.biten.sim_kart, displayPeriod.mobil.bekleyen.sim_kart],
+                    ['Hafıza Kartı (Mobil)', displayPeriod.mobil.biten.mobil_hafiza_karti, displayPeriod.mobil.bekleyen.mobil_hafiza_karti],
+                    ['Tablet', displayPeriod.mobil.biten.tablet, displayPeriod.mobil.bekleyen.tablet],
                   ].map(([lbl, biten, bek]) => (
                     <tr key={String(lbl)}>
                       <td style={cellStyle}>{lbl}</td>
@@ -1060,13 +1357,13 @@ export default function ABHaftalikIstatistik() {
                   <tr>
                     <td style={totalRowStyle}>MOBİL TOPLAM</td>
                     <td style={{ ...totalRowStyle, textAlign: 'center' }}>
-                      {formatNumberTr(activePeriod.mobil.biten.toplam)}
+                      {formatNumberTr(displayPeriod.mobil.biten.toplam)}
                     </td>
                     <td style={{ ...totalRowStyle, textAlign: 'center', color: '#fa8c16' }}>
-                      {formatNumberTr(activePeriod.mobil.bekleyen.toplam)}
+                      {formatNumberTr(displayPeriod.mobil.bekleyen.toplam)}
                     </td>
                     <td style={{ ...totalRowStyle, textAlign: 'center' }}>
-                      {formatNumberTr(activePeriod.mobil.toplam)}
+                      {formatNumberTr(displayPeriod.mobil.toplam)}
                     </td>
                   </tr>
                 </tbody>
@@ -1089,10 +1386,10 @@ export default function ABHaftalikIstatistik() {
                 </thead>
                 <tbody>
                   {[
-                    ['Bilgisayar ve Harddisk', activePeriod.veri.biten.pc_hdd, activePeriod.veri.bekleyen.pc_hdd],
-                    ['Flash Bellek', activePeriod.veri.biten.flash_disk, activePeriod.veri.bekleyen.flash_disk],
-                    ['Hafıza Kartı (Veri)', activePeriod.veri.biten.veri_hafiza_karti, activePeriod.veri.bekleyen.veri_hafiza_karti],
-                    ['DVD, CD, Kamera, Ses Kayıt Cihazı, DVR vb.', activePeriod.veri.biten.diger_veri, activePeriod.veri.bekleyen.diger_veri],
+                    ['Bilgisayar ve Harddisk', displayPeriod.veri.biten.pc_hdd, displayPeriod.veri.bekleyen.pc_hdd],
+                    ['Flash Bellek', displayPeriod.veri.biten.flash_disk, displayPeriod.veri.bekleyen.flash_disk],
+                    ['Hafıza Kartı (Veri)', displayPeriod.veri.biten.veri_hafiza_karti, displayPeriod.veri.bekleyen.veri_hafiza_karti],
+                    ['DVD, CD, Kamera, Ses Kayıt Cihazı, DVR vb.', displayPeriod.veri.biten.diger_veri, displayPeriod.veri.bekleyen.diger_veri],
                   ].map(([lbl, biten, bek]) => (
                     <tr key={String(lbl)}>
                       <td style={cellStyle}>{lbl}</td>
@@ -1108,13 +1405,13 @@ export default function ABHaftalikIstatistik() {
                   <tr>
                     <td style={totalRowStyle}>VERİ TOPLAM</td>
                     <td style={{ ...totalRowStyle, textAlign: 'center' }}>
-                      {formatNumberTr(activePeriod.veri.biten.toplam)}
+                      {formatNumberTr(displayPeriod.veri.biten.toplam)}
                     </td>
                     <td style={{ ...totalRowStyle, textAlign: 'center', color: '#fa8c16' }}>
-                      {formatNumberTr(activePeriod.veri.bekleyen.toplam)}
+                      {formatNumberTr(displayPeriod.veri.bekleyen.toplam)}
                     </td>
                     <td style={{ ...totalRowStyle, textAlign: 'center' }}>
-                      {formatNumberTr(activePeriod.veri.toplam)}
+                      {formatNumberTr(displayPeriod.veri.toplam)}
                     </td>
                   </tr>
                 </tbody>
@@ -1139,25 +1436,25 @@ export default function ABHaftalikIstatistik() {
                   <tr>
                     <td style={{ ...cellStyle, fontWeight: 700 }}>ŞAHIS SAYISI</td>
                     <td style={{ ...cellStyle, textAlign: 'center', fontWeight: 700 }}>
-                      {formatNumberTr(activePeriod.genel_toplam.biten_sahis)}
+                      {formatNumberTr(displayPeriod.genel_toplam.biten_sahis)}
                     </td>
                     <td style={{ ...cellStyle, textAlign: 'center', fontWeight: 700, color: '#fa8c16' }}>
-                      {formatNumberTr(activePeriod.genel_toplam.bekleyen_sahis)}
+                      {formatNumberTr(displayPeriod.genel_toplam.bekleyen_sahis)}
                     </td>
                     <td style={{ ...cellStyle, textAlign: 'center', fontWeight: 700 }}>
-                      {formatNumberTr(activePeriod.genel_toplam.toplam_sahis)}
+                      {formatNumberTr(displayPeriod.genel_toplam.toplam_sahis)}
                     </td>
                   </tr>
                   <tr>
                     <td style={totalRowStyle}>MATERYAL SAYISI</td>
                     <td style={{ ...totalRowStyle, textAlign: 'center', color: '#13c2c2' }}>
-                      {formatNumberTr(activePeriod.genel_toplam.biten_materyal)}
+                      {formatNumberTr(displayPeriod.genel_toplam.biten_materyal)}
                     </td>
                     <td style={{ ...totalRowStyle, textAlign: 'center', color: '#fa8c16' }}>
-                      {formatNumberTr(activePeriod.genel_toplam.bekleyen_materyal)}
+                      {formatNumberTr(displayPeriod.genel_toplam.bekleyen_materyal)}
                     </td>
                     <td style={{ ...totalRowStyle, textAlign: 'center' }}>
-                      {formatNumberTr(activePeriod.genel_toplam.toplam_materyal)}
+                      {formatNumberTr(displayPeriod.genel_toplam.toplam_materyal)}
                     </td>
                   </tr>
                 </tbody>
@@ -1169,8 +1466,8 @@ export default function ABHaftalikIstatistik() {
               <table style={{ width: '100%', borderCollapse: 'collapse', marginBottom: 12 }}>
                 <thead>
                   <tr>
-                    <th style={{ ...headerCellStyle, background: '#1e3a5f' }} colSpan={3}>
-                      {activePeriod.donem_etiketi} TARİHLERİ ARASI BİTEN - GELEN MATERYAL SAYILARI
+                    <th style={{ ...headerCellStyle, background: isRangeView ? '#0958d9' : isMonthlyView ? '#391085' : '#1e3a5f' }} colSpan={3}>
+                      {displayPeriod.donem_etiketi} TARİHLERİ ARASI BİTEN - GELEN MATERYAL SAYILARI{isRangeView && rangeSummary ? ` (${rangeSummary.weekCount} HAFTA)` : isMonthlyView ? ' (1 AYLIK)' : ''}
                     </th>
                   </tr>
                   <tr>
@@ -1183,21 +1480,21 @@ export default function ABHaftalikIstatistik() {
                   <tr style={{ background: 'rgba(22, 104, 220, 0.1)' }}>
                     <td style={{ ...cellStyle, fontWeight: 700 }}>Şahıs Sayısı</td>
                     <td style={{ ...cellStyle, textAlign: 'center', fontWeight: 700, color: '#52c41a' }}>
-                      {toNum(activePeriod.hareket?.biten_sahis)}
+                      {toNum(displayPeriod.hareket?.biten_sahis)}
                     </td>
                     <td style={{ ...cellStyle, textAlign: 'center', fontWeight: 700, color: '#1668dc' }}>
-                      {toNum(activePeriod.hareket?.yeni_sahis)}
+                      {toNum(displayPeriod.hareket?.yeni_sahis)}
                     </td>
                   </tr>
                   {[
-                    ['Cep Telefonu', activePeriod.hareket?.biten_cep_telefonu, activePeriod.hareket?.yeni_cep_telefonu],
-                    ['SİM Kart', activePeriod.hareket?.biten_sim_kart, activePeriod.hareket?.yeni_sim_kart],
-                    ['Hafıza Kartı (Mobil)', activePeriod.hareket?.biten_mobil_hafiza, activePeriod.hareket?.yeni_mobil_hafiza],
-                    ['Tablet', activePeriod.hareket?.biten_tablet, activePeriod.hareket?.yeni_tablet],
-                    ['Bilgisayar ve Harddisk', activePeriod.hareket?.biten_pc_hdd, activePeriod.hareket?.yeni_pc_hdd],
-                    ['Flash Bellek', activePeriod.hareket?.biten_flash_disk, activePeriod.hareket?.yeni_flash_disk],
-                    ['Hafıza Kartı (Veri)', activePeriod.hareket?.biten_veri_hafiza, activePeriod.hareket?.yeni_veri_hafiza],
-                    ['DVD, CD, Kamera, DVR vb.', activePeriod.hareket?.biten_diger_veri, activePeriod.hareket?.yeni_diger_veri],
+                    ['Cep Telefonu', displayPeriod.hareket?.biten_cep_telefonu, displayPeriod.hareket?.yeni_cep_telefonu],
+                    ['SİM Kart', displayPeriod.hareket?.biten_sim_kart, displayPeriod.hareket?.yeni_sim_kart],
+                    ['Hafıza Kartı (Mobil)', displayPeriod.hareket?.biten_mobil_hafiza, displayPeriod.hareket?.yeni_mobil_hafiza],
+                    ['Tablet', displayPeriod.hareket?.biten_tablet, displayPeriod.hareket?.yeni_tablet],
+                    ['Bilgisayar ve Harddisk', displayPeriod.hareket?.biten_pc_hdd, displayPeriod.hareket?.yeni_pc_hdd],
+                    ['Flash Bellek', displayPeriod.hareket?.biten_flash_disk, displayPeriod.hareket?.yeni_flash_disk],
+                    ['Hafıza Kartı (Veri)', displayPeriod.hareket?.biten_veri_hafiza, displayPeriod.hareket?.yeni_veri_hafiza],
+                    ['DVD, CD, Kamera, DVR vb.', displayPeriod.hareket?.biten_diger_veri, displayPeriod.hareket?.yeni_diger_veri],
                   ].map(([lbl, b, y]) => (
                     <tr key={String(lbl)}>
                       <td style={cellStyle}>{lbl}</td>
@@ -1212,10 +1509,10 @@ export default function ABHaftalikIstatistik() {
                   <tr>
                     <td style={totalRowStyle}>DÖNEM MATERYAL TOPLAMI</td>
                     <td style={{ ...totalRowStyle, textAlign: 'center', color: '#52c41a' }}>
-                      {calcHareketBitenMateryal(activePeriod.hareket)}
+                      {calcHareketBitenMateryal(displayPeriod.hareket)}
                     </td>
                     <td style={{ ...totalRowStyle, textAlign: 'center', color: '#1668dc' }}>
-                      {calcHareketYeniMateryal(activePeriod.hareket)}
+                      {calcHareketYeniMateryal(displayPeriod.hareket)}
                     </td>
                   </tr>
                 </tbody>
@@ -1236,33 +1533,33 @@ export default function ABHaftalikIstatistik() {
                 <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13 }}>
                   <span>Bu Dönem İşlemi Tamamlanan Materyal:</span>
                   <b style={{ color: '#52c41a', fontSize: 15 }}>
-                    {activePeriod.alt_ozet?.islemi_tamamlanan ?? calcHareketBitenMateryal(activePeriod.hareket)}
+                    {displayPeriod.alt_ozet?.islemi_tamamlanan ?? calcHareketBitenMateryal(displayPeriod.hareket)}
                   </b>
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13 }}>
-                  <span>Sonraki Haftaya Devreden Bekleyen Materyal:</span>
+                  <span>{isAggregatedView ? 'Sonraki Döneme Devreden Bekleyen Materyal:' : 'Sonraki Haftaya Devreden Bekleyen Materyal:'}</span>
                   <b style={{ color: '#fa8c16', fontSize: 15 }}>
-                    {formatNumberTr(activePeriod.genel_toplam.bekleyen_materyal)}
+                    {formatNumberTr(displayPeriod.genel_toplam.bekleyen_materyal)}
                   </b>
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13 }}>
-                  <span>Sonraki Haftaya Devreden Bekleyen Şahıs:</span>
+                  <span>{isAggregatedView ? 'Sonraki Döneme Devreden Bekleyen Şahıs:' : 'Sonraki Haftaya Devreden Bekleyen Şahıs:'}</span>
                   <b style={{ color: '#fa8c16', fontSize: 15 }}>
-                    {formatNumberTr(activePeriod.genel_toplam.bekleyen_sahis)}
+                    {formatNumberTr(displayPeriod.genel_toplam.bekleyen_sahis)}
                   </b>
                 </div>
-                {(activePeriod.alt_ozet?.imaji_alinan !== null ||
-                  activePeriod.alt_ozet?.imaji_alinmayan !== null) && (
+                {(displayPeriod.alt_ozet?.imaji_alinan !== null ||
+                  displayPeriod.alt_ozet?.imaji_alinmayan !== null) && (
                   <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: tc.textSecondary }}>
-                    <span>İmajı Alınan: <b>{activePeriod.alt_ozet?.imaji_alinan ?? '—'}</b></span>
-                    <span>İmajı Alınmayan: <b>{activePeriod.alt_ozet?.imaji_alinmayan ?? '—'}</b></span>
+                    <span>İmajı Alınan: <b>{displayPeriod.alt_ozet?.imaji_alinan ?? '—'}</b></span>
+                    <span>İmajı Alınmayan: <b>{displayPeriod.alt_ozet?.imaji_alinmayan ?? '—'}</b></span>
                   </div>
                 )}
-                {activePeriod.boyut_gb && (calcIncelenenToplamGb(activePeriod.boyut_gb) > 0 || toNum(activePeriod.boyut_gb.yeni_gelen_gb) > 0 || toNum(activePeriod.boyut_gb.imaj_mobil_gb) > 0 || toNum(activePeriod.boyut_gb.imaj_hdd_diger_gb) > 0) && (
+                {displayPeriod.boyut_gb && (calcIncelenenToplamGb(displayPeriod.boyut_gb) > 0 || toNum(displayPeriod.boyut_gb.yeni_gelen_gb) > 0 || toNum(displayPeriod.boyut_gb.imaj_mobil_gb) > 0 || toNum(displayPeriod.boyut_gb.imaj_hdd_diger_gb) > 0) && (
                   <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: 6, fontSize: 12, color: '#13c2c2', borderTop: `1px dashed ${tc.border}`, paddingTop: 6 }}>
-                    <span>İncelenen Boyut: <b>{formatNumberTr(calcIncelenenToplamGb(activePeriod.boyut_gb))} GB</b></span>
-                    <span>İmaj Bekleyen Boyut: <b>{formatNumberTr(toNum(activePeriod.boyut_gb.imaj_mobil_gb) + toNum(activePeriod.boyut_gb.imaj_hdd_diger_gb))} GB</b></span>
-                    <span>Yeni Gelen Boyut: <b>{formatNumberTr(toNum(activePeriod.boyut_gb.yeni_gelen_gb))} GB</b></span>
+                    <span>İncelenen Boyut: <b>{formatNumberTr(calcIncelenenToplamGb(displayPeriod.boyut_gb))} GB</b></span>
+                    <span>İmaj Bekleyen Boyut: <b>{formatNumberTr(toNum(displayPeriod.boyut_gb.imaj_mobil_gb) + toNum(displayPeriod.boyut_gb.imaj_hdd_diger_gb))} GB</b></span>
+                    <span>Yeni Gelen Boyut: <b>{formatNumberTr(toNum(displayPeriod.boyut_gb.yeni_gelen_gb))} GB</b></span>
                   </div>
                 )}
               </div>

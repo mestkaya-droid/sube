@@ -9,7 +9,7 @@ const { DatabaseSync } = require('node:sqlite');
 
 const upload = multer({ limits: { fileSize: 200 * 1024 * 1024 } }); // 200 MB
 
-function dbRoutes({ store, abStore, abBackupDir, bureauDb, dbMaintenance, backupDir, addChangeLog, defaultDb, onlThumbDir, onlPreviewDir, stampNow, listBackups }) {
+function dbRoutes({ store, abStore, abBackupDir, aiStore, aiBackupDir, bureauDb, dbMaintenance, backupDir, addChangeLog, defaultDb, onlThumbDir, onlPreviewDir, stampNow, listBackups }) {
   const router = express.Router();
 
   // ─── Adli Bilişim (ab.sqlite) İstatistik & Yedekleme Uç Noktaları ─────────
@@ -68,6 +68,62 @@ function dbRoutes({ store, abStore, abBackupDir, bureauDb, dbMaintenance, backup
     }
   });
 
+  // ─── Adli İşlemler (adliisl/adliisl.sqlite) İstatistik & Yedekleme Uç Noktaları ───
+  const listAiBackups = () => {
+    if (!aiBackupDir || !fs.existsSync(aiBackupDir)) return [];
+    return fs.readdirSync(aiBackupDir)
+      .filter(f => f.endsWith('.sqlite') || f.endsWith('.json'))
+      .map(f => {
+        const s = fs.statSync(path.join(aiBackupDir, f));
+        return { name: f, size: s.size, tarih: s.mtime.toLocaleString('tr-TR') };
+      })
+      .sort((a, b) => b.name.localeCompare(a.name));
+  };
+
+  router.get('/api/db/ai/stats', (req, res) => {
+    if (!aiStore) return res.status(404).json({ error: 'Adli İşlemler veritabanı aktif değil' });
+    try {
+      const collections = aiStore.stats();
+      res.json({
+        dosyaBoyutu: aiStore.dbSize(),
+        sonGuncelleme: aiStore.dbMtime().toLocaleString('tr-TR'),
+        koleksiyonSayisi: collections.length,
+        toplamKayit: collections.filter(c => c.type === 'array').reduce((acc, c) => acc + c.count, 0),
+        collections,
+        backups: listAiBackups(),
+        dbPath: aiStore.dbFile,
+        ftsActive: typeof aiStore.hasFts === 'function' ? aiStore.hasFts() : false,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  router.post('/api/db/ai/backup', (req, res) => {
+    if (!aiStore || !aiBackupDir) return res.status(404).json({ error: 'Adli İşlemler veritabanı aktif değil' });
+    try {
+      const { etiket, kullanici } = req.body || {};
+      const fileName = `adliisl_yedek_${etiket ? etiket.replace(/[^a-zA-Z0-9_\-]/g, '_') + '_' : ''}${stampNow()}.sqlite`;
+      const targetPath = path.join(aiBackupDir, fileName);
+      aiStore.backupTo(targetPath);
+      const stat = fs.statSync(targetPath);
+      addChangeLog({ koleksiyon: 'AI VERİTABANI', islem: 'Yedekleme', detay: `Adli İşlemler yedeği oluşturuldu: ${fileName}`, kullanici });
+      res.json({ success: true, fileName, size: stat.size, tarih: stat.mtime.toLocaleString('tr-TR') });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  router.get('/api/db/ai/download', (req, res) => {
+    if (!aiStore) return res.status(404).json({ error: 'Adli İşlemler veritabanı aktif değil' });
+    try {
+      if (aiStore.checkpoint) aiStore.checkpoint();
+      res.download(aiStore.dbFile, `adliisl_${stampNow()}.sqlite`);
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
   // ─── Veritabanı İstatistikleri ────────────────────────────────────────────
   router.get('/api/db/stats', (req, res) => {
     try {
@@ -99,7 +155,7 @@ function dbRoutes({ store, abStore, abBackupDir, bureauDb, dbMaintenance, backup
 
   router.post('/api/db/integrity-check', (req, res) => {
     try {
-      const result = dbMaintenance.runIntegrityAndOptimize(store, bureauDb, abStore);
+      const result = dbMaintenance.runIntegrityAndOptimize(store, bureauDb, abStore, aiStore);
       res.json({ success: true, ...result });
     } catch (err) {
       res.status(500).json({ error: err.message });
@@ -111,9 +167,11 @@ function dbRoutes({ store, abStore, abBackupDir, bureauDb, dbMaintenance, backup
       const subeOpt = store.optimize ? store.optimize() : { ok: true };
       const s3Opt = bureauDb.optimize ? bureauDb.optimize('s3') : { ok: true };
       const abOpt = abStore && abStore.optimize ? abStore.optimize() : { ok: true };
+      const aiOpt = aiStore && aiStore.optimize ? aiStore.optimize() : { ok: true };
       if (store.checkpoint) store.checkpoint();
       if (abStore && abStore.checkpoint) abStore.checkpoint();
-      res.json({ success: true, sube: subeOpt, s3: s3Opt, ab: abOpt });
+      if (aiStore && aiStore.checkpoint) aiStore.checkpoint();
+      res.json({ success: true, sube: subeOpt, s3: s3Opt, ab: abOpt, ai: aiOpt });
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
@@ -125,6 +183,7 @@ function dbRoutes({ store, abStore, abBackupDir, bureauDb, dbMaintenance, backup
       if (typeof store.rebuildFts === 'function') {
         store.rebuildFts();
         if (abStore && typeof abStore.rebuildFts === 'function') abStore.rebuildFts();
+        if (aiStore && typeof aiStore.rebuildFts === 'function') aiStore.rebuildFts();
         res.json({ success: true, message: 'FTS5 tam metin arama indeksi başarıyla senkronize edildi.' });
       } else {
         res.json({ success: false, message: 'FTS5 motoru aktif değil.' });

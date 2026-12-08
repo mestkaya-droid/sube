@@ -213,8 +213,61 @@ try {
     console.error('[AB-DB] Migrasyon uyarısı:', migErr.message);
 }
 
-const storeFor = (key) => (isAbKey(key) ? abStore : store);
+const storeFor = (key) => (isAbKey(key) ? abStore : isAiKey(key) ? aiStore : store);
 console.log(`[AB-DB] Adli Bilişim veritabanı aktif: ${abStore.dbFile}`);
+
+// ─── Adli İşlemler Büro Amirliği (AI) Ayrı SQLite Veritabanı (adliisl/) ──────
+// Adli İşlemler bürosuna ait tüm koleksiyonlar (SİBERAY, Aranan Şahıslar, Alınan İfadeler vb.)
+// ve veritabanı adliisl/adliisl.sqlite altında bağımsız olarak tutulur.
+const AI_ARRAY_KEYS = [
+    'ai_siberay_etkinlikler',
+    'ai_siberay_okullar',
+    'ai_aranan_sahislar',
+    'ai_alinan_ifadeler',
+];
+const AI_ALL_KEYS = new Set(AI_ARRAY_KEYS);
+function isAiKey(key) {
+    const k = String(key || '');
+    return AI_ALL_KEYS.has(k) || k.startsWith('ai_');
+}
+
+const AI_DATA_DIR = process.env.AI_DATA_DIR
+    ? path.resolve(process.env.AI_DATA_DIR)
+    : path.resolve(__dirname, 'adliisl');
+const AI_DEFAULT_DATA = {
+    ai_siberay_etkinlikler: [],
+    ai_siberay_okullar: [],
+    ai_aranan_sahislar: [],
+    ai_alinan_ifadeler: [],
+};
+const aiStore = createStore({
+    dir: AI_DATA_DIR,
+    dbFileName: 'adliisl.sqlite',
+    defaultData: AI_DEFAULT_DATA,
+});
+aiStore.init();
+
+// Ana sube.sqlite içinde önceden kalmış ai_* verileri varsa kayıpsız olarak adliisl/adliisl.sqlite'a taşı
+try {
+    let migratedAi = false;
+    for (const k of AI_ARRAY_KEYS) {
+        const aiExisting = aiStore.getArray(k);
+        const mainExisting = store.isArrayColl(k) ? store.getArray(k) : [];
+        if ((!aiExisting || aiExisting.length === 0) && Array.isArray(mainExisting) && mainExisting.length > 0) {
+            aiStore.setArray(k, mainExisting);
+            store.setArray(k, []);
+            migratedAi = true;
+            console.log(`[AI-DB] ${k} (${mainExisting.length} kayıt) sube.sqlite -> adliisl/adliisl.sqlite aktarıldı.`);
+        }
+    }
+    if (migratedAi) {
+        aiStore.checkpoint();
+        store.checkpoint();
+    }
+} catch (migAiErr) {
+    console.error('[AI-DB] Migrasyon uyarısı:', migAiErr.message);
+}
+console.log(`[AI-DB] Adli İşlemler veritabanı aktif: ${aiStore.dbFile}`);
 
 // Sürüm kontrolü (version.txt varsa ve farklıysa veritabanına mühürle)
 try {
@@ -301,6 +354,8 @@ const listBackups = () => {
 // Otomatik günlük yedek (çalışırken güvenli anlık görüntü) - son 14 günlük yedek tutulur
 const abBackupDir = path.join(AB_DATA_DIR, 'yedekler');
 if (!fs.existsSync(abBackupDir)) fs.mkdirSync(abBackupDir, { recursive: true });
+const aiBackupDir = path.join(AI_DATA_DIR, 'yedekler');
+if (!fs.existsSync(aiBackupDir)) fs.mkdirSync(aiBackupDir, { recursive: true });
 
 const dailyBackup = () => {
     try {
@@ -317,6 +372,13 @@ const dailyBackup = () => {
             abStore.backupTo(abTarget);
             const abOlds = fs.readdirSync(abBackupDir).filter(f => /^otomatik_.*\.sqlite$/.test(f)).sort().reverse().slice(14);
             for (const f of abOlds) { try { fs.unlinkSync(path.join(abBackupDir, f)); } catch {} }
+        }
+        // Adli İşlemler (adliisl/adliisl.sqlite) ayrı günlük yedeği
+        const aiTarget = path.join(aiBackupDir, `otomatik_${day}.sqlite`);
+        if (!fs.existsSync(aiTarget)) {
+            aiStore.backupTo(aiTarget);
+            const aiOlds = fs.readdirSync(aiBackupDir).filter(f => /^otomatik_.*\.sqlite$/.test(f)).sort().reverse().slice(14);
+            for (const f of aiOlds) { try { fs.unlinkSync(path.join(aiBackupDir, f)); } catch {} }
         }
     } catch (e) {
         console.error('[Yedek] Günlük yedek alınamadı:', e.message);
@@ -2097,6 +2159,8 @@ app.use(dbRoutes({
     store,
     abStore,
     abBackupDir,
+    aiStore,
+    aiBackupDir,
     bureauDb,
     dbMaintenance,
     backupDir,
@@ -2107,7 +2171,7 @@ app.use(dbRoutes({
     stampNow,
     listBackups
 }));
-dbMaintenance.startScheduledMaintenance(store, bureauDb, abStore);
+dbMaintenance.startScheduledMaintenance(store, bureauDb, abStore, aiStore);
 
 // ─── Koleksiyon: Tüm Kayıtlar ────────────────────────────────────────────
 app.get('/api/collection/:key', (req, res) => {
@@ -2424,6 +2488,7 @@ app.get('/api/system/export-app', (req, res) => {
             excludes.push('backend/key.pem');
             excludes.push('S3/data');
             excludes.push('./data');
+            excludes.push('./adliisl');
         } else {
             // TAM YEDEK (Uygulama + DB):
             // Başka bilgisayara doğrudan taşınabilir, offline çalışan tam paket!
@@ -2431,6 +2496,7 @@ app.get('/api/system/export-app', (req, res) => {
             // WAL günlüğünü ana SQLite dosyasına işle:
             store.checkpoint();
             try { if (abStore && abStore.checkpoint) abStore.checkpoint(); } catch (_) {}
+            try { if (aiStore && aiStore.checkpoint) aiStore.checkpoint(); } catch (_) {}
             try { if (bureauDb && bureauDb.checkpoint) bureauDb.checkpoint('s3'); } catch (_) {}
         }
 
@@ -2522,6 +2588,9 @@ app.post('/api/system/update-app', (req, res, next) => {
             store.backupTo(path.join(backupDir, `pre_update_${stampNow()}.sqlite`));
             if (abStore && abBackupDir) {
                 abStore.backupTo(path.join(abBackupDir, `pre_update_${stampNow()}.sqlite`));
+            }
+            if (aiStore && aiBackupDir) {
+                aiStore.backupTo(path.join(aiBackupDir, `pre_update_${stampNow()}.sqlite`));
             }
         } catch (_) {}
 

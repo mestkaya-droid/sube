@@ -1169,6 +1169,7 @@ export async function exportABKurumsalExcel(opts: {
   seciliYil: string
   includeSahisler?: boolean
   haftalikLimit?: number
+  sadeceYedekle?: boolean
 }): Promise<void> {
   const {
     dosyalar,
@@ -1178,6 +1179,7 @@ export async function exportABKurumsalExcel(opts: {
     seciliYil,
     includeSahisler = true,
     haftalikLimit = 52,
+    sadeceYedekle = false,
   } = opts
 
   let sahisler: ABSahisRaporu[] = []
@@ -1256,20 +1258,66 @@ export async function exportABKurumsalExcel(opts: {
   const wsGenel = wb.addWorksheet(`Genel İstatistik ${seciliYil}`)
   buildGenelIstatistikSheet(wsGenel, aylikTablolar, yillikTablo, seciliYil)
 
-  // İndir
+  // Aylık sunucu yedeğini data/bureaus/ab/adlibilisimydk klasörüne kaydet
   const buffer = await wb.xlsx.writeBuffer()
+  const simdi = new Date()
+  const aylikDosyaAdi = `Adli_Bilisim_Genel_Istatistik_${simdi.getFullYear()}_${String(simdi.getMonth() + 1).padStart(2, '0')}.xlsx`
+  try {
+    await axios.post(
+      `/api/bureau-db/ab/klasor/adlibilisimydk/${aylikDosyaAdi}`,
+      buffer,
+      { headers: { 'Content-Type': 'application/octet-stream' } }
+    )
+  } catch {
+    // Sunucu yedeği yazılamasa bile tarayıcı indirmesini engelleme
+  }
+
+  if (sadeceYedekle) return
+
+  // İndir
   const blob = new Blob([buffer], {
     type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   })
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
-  const tarihDamga = new Date().toLocaleDateString('tr-TR').replace(/\./g, '_')
+  const tarihDamga = simdi.toLocaleDateString('tr-TR').replace(/\./g, '_')
   a.href = url
   a.download = `Adli_Bilisim_Genel_Istatistik_${seciliYil}_${tarihDamga}.xlsx`
   document.body.appendChild(a)
   a.click()
   document.body.removeChild(a)
   URL.revokeObjectURL(url)
+}
+
+let checkedMonthlyBackupKey = ''
+
+export async function ensureMonthlyABExcelBackup(opts: {
+  dosyalar: ABDosyaKaydi[]
+  haftaliklar: ABHaftalikDonem[]
+  aylikTablolar: ABAylikTablolar
+  yillikTablo: ABYillikTablo
+}): Promise<void> {
+  if (opts.haftaliklar.length === 0 && opts.dosyalar.length === 0) return
+  const simdi = new Date()
+  const yil = String(simdi.getFullYear())
+  const ay = String(simdi.getMonth() + 1).padStart(2, '0')
+  const key = `${yil}_${ay}`
+  if (checkedMonthlyBackupKey === key) return
+  checkedMonthlyBackupKey = key
+
+  const aylikDosyaAdi = `Adli_Bilisim_Genel_Istatistik_${key}.xlsx`
+  try {
+    const check = await axios.get(`/api/bureau-db/ab/klasor/adlibilisimydk/${aylikDosyaAdi}/var-mi`)
+    if (check.data?.exists) return
+    await exportABKurumsalExcel({
+      ...opts,
+      seciliYil: yil,
+      haftalikLimit: Math.min(opts.haftaliklar.length || 52, 104),
+      sadeceYedekle: true,
+    })
+  } catch {
+    // Sessiz yedekleme hatası UI'ı etkilemez
+  }
 }
 
 function buildDosyaSheet(

@@ -53,6 +53,11 @@ const ABDosyaDefteri = React.lazy(() => import('./pages/ab/ABDosyaDefteri'))
 const ABHaftalikIstatistik = React.lazy(() => import('./pages/ab/ABHaftalikIstatistik'))
 const ABIstatistikRapor = React.lazy(() => import('./pages/ab/ABIstatistikRapor'))
 
+// AI — Adli İşlemler Büro Amirliği Sayfaları
+const AIArananSahislar = React.lazy(() => import('./pages/ai/AIArananSahislar'))
+const AIAlinanIfadeler = React.lazy(() => import('./pages/ai/AIAlinanIfadeler'))
+const AISiberay = React.lazy(() => import('./pages/ai/AISiberay'))
+
 function useEffectiveCurrentUser() {
   const user = useAuthStore((s) => s.user)
   const users = useUsersStore((s) => s.users)
@@ -205,7 +210,7 @@ function App() {
               <Route path="bureau/s4" element={<BureauRoute bureau="S4"><BureauPlaceholder bureauId="S4" /></BureauRoute>} />
               <Route path="bureau/s5" element={<BureauRoute bureau="S5"><BureauPlaceholder bureauId="S5" /></BureauRoute>} />
               <Route path="bureau/tod" element={<BureauRoute bureau="TOD"><BureauPlaceholder bureauId="TOD" /></BureauRoute>} />
-              <Route path="bureau/ai" element={<BureauRoute bureau="AI"><BureauPlaceholder bureauId="AI" /></BureauRoute>} />
+              <Route path="bureau/ai" element={<Navigate to="/ai/aranan-sahislar" replace />} />
               <Route path="bureau/ab" element={<Navigate to="/ab" replace />} />
 
               {/* AB — Adli Bilişim Büro Amirliği */}
@@ -213,6 +218,12 @@ function App() {
               <Route path="ab/kayitlar" element={<BureauRoute bureau="AB"><ABDosyaDefteri /></BureauRoute>} />
               <Route path="ab/haftalik" element={<BureauRoute bureau="AB"><ABHaftalikIstatistik /></BureauRoute>} />
               <Route path="ab/istatistik" element={<BureauRoute bureau="AB"><ABIstatistikRapor /></BureauRoute>} />
+
+              {/* AI — Adli İşlemler Büro Amirliği */}
+              <Route path="ai" element={<Navigate to="/ai/aranan-sahislar" replace />} />
+              <Route path="ai/aranan-sahislar" element={<BureauRoute bureau="AI"><AIArananSahislar /></BureauRoute>} />
+              <Route path="ai/alinan-ifadeler" element={<BureauRoute bureau="AI"><AIAlinanIfadeler /></BureauRoute>} />
+              <Route path="ai/siberay" element={<BureauRoute bureau="AI"><AISiberay /></BureauRoute>} />
 
               {/* Diğer */}
               <Route path="notifications" element={<NotificationsPage />} />

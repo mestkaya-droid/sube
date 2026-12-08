@@ -18,6 +18,8 @@ const express = require(require.resolve('express', { paths: [KOK] }))
 
 const BURO_DIZINLERI = {
   s3: path.join(KOK, 'S3', 'data', 's3-veritabani'),
+  ai: path.join(KOK, 'adliisl'),
+  adliisl: path.join(KOK, 'adliisl'),
 }
 
 const MAKS_YEDEK = 15
@@ -622,6 +624,48 @@ function router() {
     } catch (e) {
       res.status(500).json({ success: false, error: e.message })
     }
+  })
+
+  // Büro alt klasörüne ikili dosya kaydet (örn. /api/bureau-db/ab/klasor/adlibilisimydk/rapor.xlsx)
+  r.post('/:buro/klasor/:klasor/:ad', express.raw({ type: '*/*', limit: '200mb' }), (req, res) => {
+    const buroDir = buroDizini(req.params.buro)
+    if (!buroDir || !gecerliAd(req.params.klasor) || !gecerliAd(req.params.ad)) {
+      return res.status(400).json({ error: 'Geçersiz büro, klasör veya dosya adı' })
+    }
+    try {
+      const klasorYol = path.join(buroDir, req.params.klasor)
+      const hedefYol = path.join(klasorYol, req.params.ad)
+      atomikYaz(hedefYol, req.body)
+
+      // adlibilisimydk klasöründe tam Excel yedekleri için yalnızca son 3 ayı tut, eskileri eskiden yeniye sil
+      if (req.params.klasor === 'adlibilisimydk' && fs.existsSync(klasorYol)) {
+        const xlsxDosyalar = fs
+          .readdirSync(klasorYol)
+          .filter((f) => f.toLowerCase().endsWith('.xlsx'))
+          .sort((a, b) => a.localeCompare(b))
+        if (xlsxDosyalar.length > 3) {
+          const silinecekler = xlsxDosyalar.slice(0, xlsxDosyalar.length - 3)
+          for (const eski of silinecekler) {
+            try {
+              fs.unlinkSync(path.join(klasorYol, eski))
+            } catch (_) {}
+          }
+        }
+      }
+
+      res.json({ success: true, path: hedefYol })
+    } catch (e) {
+      res.status(500).json({ success: false, error: e.message })
+    }
+  })
+
+  r.get('/:buro/klasor/:klasor/:ad/var-mi', (req, res) => {
+    const buroDir = buroDizini(req.params.buro)
+    if (!buroDir || !gecerliAd(req.params.klasor) || !gecerliAd(req.params.ad)) {
+      return res.status(400).json({ error: 'Geçersiz büro, klasör veya dosya adı' })
+    }
+    const hedefYol = path.join(buroDir, req.params.klasor, req.params.ad)
+    res.json({ exists: fs.existsSync(hedefYol) })
   })
 
   return r

@@ -11,7 +11,7 @@ let lastMaintenanceResult = null;
 let maintenanceTimer = null;
 let lastRanDate = '';
 
-function runIntegrityAndOptimize(store, bureauDb, abStore) {
+function runIntegrityAndOptimize(store, bureauDb, abStore, aiStore) {
   const stamp = new Date().toISOString();
   console.log(`[DB Maintenance] Veritabanı bütünlük kontrolü ve optimizasyon başlatıldı (${new Date().toLocaleTimeString('tr-TR')})...`);
 
@@ -49,7 +49,20 @@ function runIntegrityAndOptimize(store, bureauDb, abStore) {
     }
   }
 
-  const isHealthy = (subeCheck.ok !== false) && (s3Check.ok !== false) && (abCheck.ok !== false);
+  // 4. Adli İşlemler Büro Amirliği Veritabanı (adliisl/adliisl.sqlite)
+  let aiCheck = { ok: true, status: 'skipped' };
+  let aiOpt = { ok: true };
+  if (aiStore) {
+    try {
+      aiCheck = aiStore.integrityCheck ? aiStore.integrityCheck() : { ok: true, status: 'skipped' };
+      aiOpt = aiStore.optimize ? aiStore.optimize() : { ok: true };
+      if (aiStore.checkpoint) aiStore.checkpoint();
+    } catch (e) {
+      aiCheck = { ok: false, error: e.message };
+    }
+  }
+
+  const isHealthy = (subeCheck.ok !== false) && (s3Check.ok !== false) && (abCheck.ok !== false) && (aiCheck.ok !== false);
   lastMaintenanceResult = {
     time: stamp,
     durum: isHealthy ? 'SAGLIKLI' : 'DIKKAT',
@@ -68,6 +81,11 @@ function runIntegrityAndOptimize(store, bureauDb, abStore) {
       butunluk: abCheck,
       optimizasyon: abOpt,
     },
+    ai: {
+      dosya: 'adliisl/adliisl.sqlite',
+      butunluk: aiCheck,
+      optimizasyon: aiOpt,
+    },
   };
 
   if (isHealthy) {
@@ -79,13 +97,13 @@ function runIntegrityAndOptimize(store, bureauDb, abStore) {
   return lastMaintenanceResult;
 }
 
-function startScheduledMaintenance(store, bureauDb, abStore) {
+function startScheduledMaintenance(store, bureauDb, abStore, aiStore) {
   if (maintenanceTimer) clearInterval(maintenanceTimer);
 
   // Açılıştan 30 saniye sonra ilk hafif kontrol
   setTimeout(() => {
     try {
-      runIntegrityAndOptimize(store, bureauDb, abStore);
+      runIntegrityAndOptimize(store, bureauDb, abStore, aiStore);
     } catch (e) {
       console.error('[DB Maintenance] İlk bakım hatası:', e.message);
     }
@@ -100,7 +118,7 @@ function startScheduledMaintenance(store, bureauDb, abStore) {
     if (hour === 3 && lastRanDate !== todayStr) {
       lastRanDate = todayStr;
       try {
-        runIntegrityAndOptimize(store, bureauDb, abStore);
+        runIntegrityAndOptimize(store, bureauDb, abStore, aiStore);
       } catch (e) {
         console.error('[DB Maintenance] Gece bakımı hatası:', e.message);
       }

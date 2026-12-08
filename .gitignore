@@ -21,6 +21,7 @@ backend/cert.pem
 backend/key.pem
 S3/data/
 data/
+adliisl/
 
 # Büyük arşiv, eğitim ve geçici dosyalar
 *.zip

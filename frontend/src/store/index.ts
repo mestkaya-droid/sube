@@ -40,7 +40,8 @@ export function getUserDefaultPath(user: any): string {
   if (primary === 'ONL') return '/onl'
   if (primary === 'S3') return '/s3'
   if (primary === 'AB') return '/ab'
-  if (['S1', 'S2', 'S4', 'S5', 'TOD', 'AI'].includes(primary)) {
+  if (primary === 'AI') return '/ai/aranan-sahislar'
+  if (['S1', 'S2', 'S4', 'S5', 'TOD'].includes(primary)) {
     return `/bureau/${primary.toLowerCase()}`
   }
   return '/notifications'
