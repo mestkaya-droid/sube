@@ -1,0 +1,44 @@
+# Bağımlılıklar
+node_modules/
+frontend/node_modules/
+backend/node_modules/
+S3/node_modules/
+
+# Derleme çıktıları ve önbellek
+frontend/dist/
+frontend/.vite/
+
+# Veritabanı, Yedekler ve Yüklenen Medyalar (Kod dışı canlı veriler)
+backend/sube.sqlite
+backend/sube.sqlite-wal
+backend/sube.sqlite-shm
+backend/db.json
+backend/db.json.migrated-*
+backend/backups/
+backend/uploads/
+backend/ncmec_duzenleme_loglari/
+backend/cert.pem
+backend/key.pem
+S3/data/
+data/
+
+# Büyük arşiv, eğitim ve geçici dosyalar
+*.zip
+*.rar
+*.pdf
+*.xlsx
+tur.traineddata
+*.log
+debug_ocr_output.txt
+ocr_output*.txt
+list.txt
+scratch_*
+
+# Yerel Yapay Zeka (Ollama ve Modeller)
+.ollama/
+ollama/
+ollama_models/
+S3/.ollama/
+S3/ollama/
+S3/models/
+S3/ollama_models/
