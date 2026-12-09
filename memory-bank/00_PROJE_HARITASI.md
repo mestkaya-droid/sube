@@ -22,8 +22,11 @@ Bu dosya, projenin tüm modüllerini ve dosya konumlarını özetler. Yapay zeka
   * `aiRoutes.js` — Yapay zeka entegrasyon uç noktaları.
   * `dbRoutes.js` — Veritabanı, koleksiyon ve yedekleme uç noktaları.
   * `ncmecDuzenleme.js` — S3 NCMEC klasör/rapor düzenleme ve loglama uç noktaları.
+  * `s3IncelemeAnaliz.js` — S3 İnceleme ve Analiz Raporlama telefon ekranı OCR ve yerel AI düzeltme uç noktaları.
 * `backend/services/`:
   * `dbMaintenance.js` — Veritabanı bakım ve temizlik servisleri.
+  * `telegramChatOcr.js` — Dış çekim telefon ekranı kırpma, otomatik yön düzeltme ve Telegram profil/sohbet balon (sol/sağ) OCR ayrıştırma servisi.
+  * `modernOcrWorker.py` — Kalıcı Python OCR işçisi (`RapidOCR` PP-OCRv6 ONNX + `Microsoft Windows Türkçe OCR` / `winocr`).
 * `backend/uploads/` — Harici medya/PDF dosyaları (`onl_resen_pdfs/`, `onl_thumbs/`, `onl_previews/`) — `.gitignore` içinde.
 
 ---
@@ -54,5 +57,5 @@ React 18 + TypeScript + Vite + Ant Design + Zustand + ECharts. Derleme çıktıs
 * **S3 (Çocuk Koruma Bürosu — `frontend/src/pages/s3/` ve `S3/src/`):**
   * Ana giriş: `S3Page.tsx`, `S3App.jsx`, `s3Storage.js`, `s3Constants.js`, `yetkiSistemi.js`
   * NCMEC Modülleri: `NcmecRaporAnaliz.jsx`, `NcmecTopluPdfTakip.jsx`, `NcmecPaketRaporlama.jsx`, `NcmecKlasorDuzenleme.jsx`, `NcmecCaprazEslesme.jsx`, `NcmecMatbuSablonModal.jsx`, `ncmecMatbuSablonHelper.js`, `ncmecWordRaporHelper.js`, `ncmecArsivHelper.js`, `ncmecTableDetector.js`, `ncmecDictionary.js`
-  * Diğer S3 Araçları: `OtelBirliktelikAnalizi.jsx`, `WordExcelAktarim.jsx`, `PdfKisiKartiModal.jsx`, `syncArsivAnahtarlari.js`, `syncClient.js`, `tesseractOffline.js`
+  * Diğer S3 Araçları: `IncelemeAnalizRaporlama.jsx`, `incelemeAnalizRaporHelper.js`, `OtelBirliktelikAnalizi.jsx`, `WordExcelAktarim.jsx`, `PdfKisiKartiModal.jsx`, `syncArsivAnahtarlari.js`, `syncClient.js`, `tesseractOffline.js`
   * ⚠️ **Dikkat:** `S3/src/` klasöründe `frontend/src/pages/s3/` ile paralel duran eski/bağımsız S3 kopyaları vardır. S3 değişikliği yaparken hangi dosyanın canlıda kullanıldığını (`frontend/src/pages/s3/`) ve `S3/src/` ile senkron gerekip gerekmediğini kontrol et.

@@ -7,6 +7,8 @@ S3/node_modules/
 # Derleme çıktıları ve önbellek
 frontend/dist/
 frontend/.vite/
+__pycache__/
+*.pyc
 
 # Veritabanı, Yedekler ve Yüklenen Medyalar (Kod dışı canlı veriler)
 backend/sube.sqlite

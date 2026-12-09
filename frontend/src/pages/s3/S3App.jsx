@@ -154,6 +154,7 @@ import PdfKisiKartiModal from "./PdfKisiKartiModal.jsx";
 import NcmecRaporAnaliz from "./NcmecRaporAnaliz.jsx";
 const NcmecTopluPdfTakip = lazy(() => import("./NcmecTopluPdfTakip.jsx"));
 const NcmecKlasorDuzenleme = lazy(() => import("./NcmecKlasorDuzenleme.jsx"));
+const IncelemeAnalizRaporlama = lazy(() => import("./IncelemeAnalizRaporlama.jsx"));
 import { OtelBirliktelikAnalizi } from "./OtelBirliktelikAnalizi.jsx";
 
 function ModulYukleniyor({ modulAdi = "Modül" }) {
@@ -17482,6 +17483,12 @@ ${birlesmisIcerik}
         {aktifMenu === "ncmec_duzenleme" && (
           <Suspense fallback={<ModulYukleniyor modulAdi="NCMEC Düzenleme Modülü" />}>
             <NcmecKlasorDuzenleme />
+          </Suspense>
+        )}
+
+        {aktifMenu === "inceleme_analiz_raporlama" && (
+          <Suspense fallback={<ModulYukleniyor modulAdi="İnceleme ve Analiz Raporlama" />}>
+            <IncelemeAnalizRaporlama />
           </Suspense>
         )}
 

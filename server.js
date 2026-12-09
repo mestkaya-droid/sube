@@ -2151,6 +2151,8 @@ app.post('/api/s3/scan-ncmec-folder', (req, res) => {
 
 // S3: NCMEC Düzenleme (PDF'in bir üst klasörünü "<sıra>-<RaporNo> <ADRES>" olarak yeniden adlandırma + geri alma)
 require('./backend/routes/ncmecDuzenleme')(app);
+// S3: İnceleme ve Analiz Raporlama (Telefon ekranı & Telegram sohbet OCR + yerel AI düzeltme)
+require('./backend/routes/s3IncelemeAnaliz')(app);
 
 // ─── Veritabanı Yönetimi, Yedekleme ve Bütünlük Denetimi (dbRoutes & dbMaintenance) ───
 const dbMaintenance = require('./backend/services/dbMaintenance');

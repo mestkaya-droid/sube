@@ -16,6 +16,7 @@ export const MENULER = [
   { id: "ncmec_toplu_pdf", ad: "Toplu PDF Okuma" },
   { id: "pdf_kisi_karti", ad: "Pdf'den Kişi Kartı Oluştur" },
   { id: "word_excel_aktarim", ad: "Word'den Excel'e" },
+  { id: "inceleme_analiz_raporlama", ad: "İnceleme ve Analiz Raporlama" },
   { id: "destek", ad: "Otel Birlikteliği Analizi" }
 ];
 
