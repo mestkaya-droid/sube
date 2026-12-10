@@ -111,7 +111,7 @@ const navItems: NavItem[] = [
       { key: 's3-ncmec-duzenleme', path: '/s3/ncmec_duzenleme', label: 'NCMEC Düzenleme' },
       { key: 's3-kisi-karti', path: '/s3/pdf_kisi_karti', label: 'PDF\'den Kişi Kartı' },
       { key: 's3-word-excel', path: '/s3/word_excel_aktarim', label: 'Word\'den Excel\'e' },
-      { key: 's3-inceleme-analiz', path: '/s3/inceleme_analiz_raporlama', label: 'İnceleme ve Analiz Raporlama' },
+      { key: 's3-inceleme-analiz', path: '/s3/inceleme_analiz_raporlama', label: 'İmaj İnceleme Raporlama' },
       { key: 's3-otel', path: '/s3/destek', label: 'Otel Birlikteliği Analizi' },
     ],
   },

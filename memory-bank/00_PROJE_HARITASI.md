@@ -1,4 +1,4 @@
-# Şube Yönetim Sistemi — Proje Haritası (`v13.16`)
+# Şube Yönetim Sistemi — Proje Haritası (`v13.28`)
 
 Bu dosya, projenin tüm modüllerini ve dosya konumlarını özetler. Yapay zeka her yeni görevde önce ilgili modülün dosyalarını buradan bulur; tüm projeyi baştan taramaz.
 
@@ -7,7 +7,7 @@ Bu dosya, projenin tüm modüllerini ve dosya konumlarını özetler. Yapay zeka
 ## 1. Genel Yapı (Kök Dizin)
 * `server.js` — Ana HTTPS Express sunucusu (Port `8060`). `frontend/dist/` klasörünü statik sunar.
 * `baslat.bat` / `derle.bat` — Sunucu başlatma (otomatik yeniden başlatmalı döngü) ve frontend derleme betikleri.
-* `version.txt` — Güncel uygulama sürümü (`v13.16`).
+* `version.txt` — Güncel uygulama sürümü (`v13.28`).
 * `GEMINI.md` — Yapay zeka çalışma ve kod koruma kuralları (otomatik yüklenir).
 * `memory-bank/` — Kısa, güncel proje hafızası (`00_PROJE_HARITASI.md`, `01_MIMARI_VE_KURALLAR.md`, `02_AKTIF_DURUM.md`).
 * `docs/PROJECT_STATE_ARCHIVE.md` — Eski 341 KB'lık geçmiş kayıt arşivi (yalnızca geçmiş araştırılacaksa bakılır).
@@ -22,7 +22,7 @@ Bu dosya, projenin tüm modüllerini ve dosya konumlarını özetler. Yapay zeka
   * `aiRoutes.js` — Yapay zeka entegrasyon uç noktaları.
   * `dbRoutes.js` — Veritabanı, koleksiyon ve yedekleme uç noktaları.
   * `ncmecDuzenleme.js` — S3 NCMEC klasör/rapor düzenleme ve loglama uç noktaları.
-  * `s3IncelemeAnaliz.js` — S3 İnceleme ve Analiz Raporlama telefon ekranı OCR ve yerel AI düzeltme uç noktaları.
+  * `s3IncelemeAnaliz.js` — S3 İmaj İnceleme Raporlama telefon ekranı OCR, `/ocr-teshis` ve yerel AI düzeltme uç noktaları.
 * `backend/services/`:
   * `dbMaintenance.js` — Veritabanı bakım ve temizlik servisleri.
   * `telegramChatOcr.js` — Dış çekim telefon ekranı kırpma, otomatik yön düzeltme ve Telegram profil/sohbet balon (sol/sağ) OCR ayrıştırma servisi.

@@ -5,42 +5,79 @@ Node.js (telegramChatOcr.js) ile stdin/stdout üzerinden JSON-Lines protokolüyl
 Modeller başlangıçta bir kez belleğe yüklenir; her görsel ~0.4-0.5 sn içinde tamamen çevrimdışı taranır.
 """
 import sys
+import os
 import io
 import re
 import json
 import base64
 import logging
 
+# Taşınabilir Python klasöründeki VC++ runtime DLL'lerinin (.pyd modülleri için) her zaman bulunmasını sağla
+if hasattr(os, "add_dll_directory"):
+    try:
+        os.add_dll_directory(os.path.dirname(sys.executable))
+    except Exception:
+        pass
+
 # RapidOCR bilgi loglarının stdout JSON kanalını kirletmesini önle
 logging.disable(logging.CRITICAL)
 
+FORCE_NO_WINOCR = ("--no-winocr" in sys.argv) or (os.environ.get("MODERN_OCR_NO_WINOCR") == "1")
+SAFE_THREADS = ("--safe-threads" in sys.argv) or (os.environ.get("MODERN_OCR_SAFE_THREADS") == "1")
+
+if SAFE_THREADS:
+    os.environ["OMP_NUM_THREADS"] = "1"
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+    os.environ["MKL_NUM_THREADS"] = "1"
+
+import cv2
+try:
+    cv2.setNumThreads(1)
+except Exception:
+    pass
+
 from PIL import Image, ImageFilter
-import winocr
 from rapidocr import RapidOCR
+
+_WINRT_AVAILABLE = False
+if not FORCE_NO_WINOCR:
+    try:
+        import asyncio
+        from winrt.windows.media.ocr import OcrEngine
+        from winrt.windows.globalization import Language
+        from winrt.windows.storage.streams import DataWriter
+        from winrt.windows.graphics.imaging import SoftwareBitmap, BitmapPixelFormat
+        _WINRT_AVAILABLE = True
+    except Exception:
+        _WINRT_AVAILABLE = False
 
 sys.stdin.reconfigure(encoding="utf-8")
 sys.stdout.reconfigure(encoding="utf-8")
 
 TURKISH_CHARS = set("çğıİöşüÇĞÖŞÜ")
 
-# Sonda yer alan küçük Telegram saat damgaları (örn: "01:53", "01 50", "01 x.o", "m152", "a152", "03-40", "onuz", "orsz", "ous9", "01s9", "02701", "200")
-# DİKKAT: Tek başına duran "17", "24" veya başta duran "17 sen" gibi yaş ifadelerine ASLA dokunmaz!
+# Sonda yer alan küçük Telegram saat damgaları (örn: "01:53", "Q1:50", "D1:50", "02 17", "01 50", "01 x.o", "m152", "03-40")
+# DİKKAT: Tek başına duran "17", "24", "11 12" veya başta duran "17 sen" gibi yaş ifadelerine ASLA dokunmaz!
 TRAILING_TIME_RE = re.compile(
     r"\s+(?:"
-    r"[012oO]\d\s*[:./\-\s]\s*(?:[0-9oOxXzZsS]{2}|[xX][.:][oO0])[0-9a-zA-Z✓✔vV/]*"
-    r"|[012oOmMaA][0-9oOuUnNrRsSzZ]{1,2}[0-9sSzZ]{1,2}[vV✓✔/]*"
+    r"[012oOQDCG][0-9oOlIi]\s*[:./\-]\s*(?:[0-9oOxXzZsS]{2}|[xX][.:][oO0])[0-9a-zA-Z✓✔vV/]*"
+    r"|[0oOQDC]\d\s+[0-5]\d[\s✓✔vV/]*"
+    r"|[12]\d\s+[0-5]\d\s*[✓✔vV/]+"
+    r"|[012oOmMaAQD][0-9oOuUnNrRsSzZ]{1,2}[0-9sSzZ]{1,2}[vV✓✔/]*"
     r"|o[nNuUrR][sSuUzZ0-9]{1,3}"
     r"|0[0-2]\d{2,3}[vV✓✔/]*"
     r"|[12]00[vV✓✔/]*"
-    r"|[012]?\d[:.\-][0-9]{1,2}[vV✓✔/]*"
+    r"|[012oOQD]?\d[:.\-][0-9]{1,2}[vV✓✔/]*"
     r")$"
 )
 
-# Tek başına ayrı kutu olarak yakalanan saat/okundu damgaları (örn: "01:50", "03-40", "0153", "29n0", "01:83", "o49", "02/00", "'0240", "041", "1:43", "onoz")
+# Tek başına ayrı kutu olarak yakalanan saat/okundu damgaları (örn: "01:50", "Q1:50", "02 17", "03-40", "0153", "02/00", "'0240")
 STANDALONE_TIME_RE = re.compile(
     r"^[\s'‘’\"`.,:;/\\|✓✔vV«»()\-]*"
     r"(?:"
-    r"[012oO]?\d[:./\-][0-9oO]{2}"
+    r"[012oOQDCG]?[0-9oOlIi]\s*[:./\-]\s*[0-5oO][0-9oO]"
+    r"|[0oOQD]\d\s+[0-5]\d"
+    r"|[12]\d\s+[0-5]\d\s*[✓✔vV/]+"
     r"|[012][0-9oOuUzZ][0-9a-zA-Z][0-9]"
     r"|[oO0aA]\d{2,3}"
     r"|10[012]:\d{2}"
@@ -54,10 +91,10 @@ def is_standalone_timestamp(text: str) -> bool:
     if not text:
         return False
     t = text.strip()
-    # 1 veya 2 haneli saf sayılar ("17", "18", "24") saat damgası DEĞİLDİR (yaş/adet cevabıdır)
-    if re.fullmatch(r"\d{1,2}", t):
+    # 1 veya 2 haneli saf sayılar ("17", "18", "24") veya sıfırsız çift yaş ("11 12") saat damgası DEĞİLDİR!
+    if re.fullmatch(r"\d{1,2}", t) or re.fullmatch(r"1\d\s+1\d", t):
         return False
-    return len(t) <= 9 and bool(STANDALONE_TIME_RE.fullmatch(t))
+    return len(t) <= 10 and bool(STANDALONE_TIME_RE.fullmatch(t))
 
 
 def strip_timestamp(text: str, is_chat: bool = True) -> str:
@@ -197,6 +234,165 @@ def fuse_texts(rapid_raw: str, win_raw: str, is_chat: bool = True) -> str:
     return r
 
 
+WINOCR_LANG_CANDIDATES = ("tr", "en")
+_active_winocr_lang = None
+_winocr_disabled = not _WINRT_AVAILABLE
+_winrt_loop = None
+_winrt_engine = None
+
+# WinOCR kapalıyken RapidOCR'ın Türkçe şapkalı harfleri düz okuduğu sık kelimeleri güvenle düzeltir
+TR_WORD_FIX_MAP = {
+    "cok": "çok",
+    "azdim": "azdım",
+    "goruntulu": "görüntülü",
+    "yapalim": "yapalım",
+    "ilk": "ilk",
+    "llk": "İlk",
+    "iyi": "iyi",
+    "lyi": "İyi",
+    "lyl": "İyi",
+    "nasilsin": "nasılsın",
+    "gonder": "gönder",
+    "yas": "yaş",
+    "kac": "kaç",
+    "yasindasin": "yaşındasın",
+    "buyuk": "büyük",
+    "kucuk": "küçük",
+    "ciplak": "çıplak",
+    "vucut": "vücut",
+    "ucret": "ücret",
+    "arayis": "arayış",
+    "suresi": "süresi",
+    "gecmis": "geçmiş",
+    "fotograf": "fotoğraf",
+    "gorulme": "görülme",
+    "cevrimici": "çevrimiçi",
+    "yakinda": "yakında",
+    "kullanici": "kullanıcı",
+    "hakkinda": "hakkında",
+    "guzel": "güzel",
+    "cocuk": "çocuk",
+    "kiz": "kız",
+    "ogrenci": "öğrenci",
+    "goruselim": "görüşelim",
+    "musait": "müsait",
+    "atarmisin": "atar mısın",
+    "varmi": "var mı",
+}
+
+
+def restore_turkish_words(text: str) -> str:
+    if not text or "@" in text or "http" in text.lower() or "t.me" in text.lower():
+        return text
+
+    def _repl(m):
+        w = m.group(0)
+        low = w.lower()
+        fixed = TR_WORD_FIX_MAP.get(low)
+        if not fixed:
+            if w == "Ilk":
+                return "İlk"
+            if w == "Iyi":
+                return "İyi"
+            return w
+        if w.isupper() and len(w) > 1:
+            return fixed.replace("i", "İ").replace("ı", "I").upper()
+        if w[0].isupper():
+            first = "İ" if fixed[0] == "i" else ("I" if fixed[0] == "ı" else fixed[0].upper())
+            return first + fixed[1:]
+        return fixed
+
+    return re.sub(r"\b[A-Za-z]{2,20}\b", _repl, text)
+
+
+def _init_winrt_engine():
+    global _active_winocr_lang, _winocr_disabled, _winrt_loop, _winrt_engine
+    if _winocr_disabled:
+        return False
+    if _winrt_engine is not None and _winrt_loop is not None:
+        return True
+    try:
+        if _winrt_loop is None:
+            _winrt_loop = asyncio.new_event_loop()
+        for lang_code in WINOCR_LANG_CANDIDATES:
+            try:
+                lang_obj = Language(lang_code)
+                if OcrEngine.is_language_supported(lang_obj):
+                    eng = OcrEngine.try_create_from_language(lang_obj)
+                    if eng is not None:
+                        _winrt_engine = eng
+                        _active_winocr_lang = lang_code
+                        return True
+            except Exception:
+                continue
+        eng = OcrEngine.try_create_from_user_profile_languages()
+        if eng is not None:
+            _winrt_engine = eng
+            _active_winocr_lang = "profile"
+            return True
+    except Exception:
+        pass
+    _winocr_disabled = True
+    return False
+
+
+def safe_winocr(pil_img) -> dict:
+    """Bellek-güvenli doğrudan WinRT OCR (winocr.picklify ve GC use-after-free hatasını önler)."""
+    global _winocr_disabled
+    if _winocr_disabled or not _init_winrt_engine():
+        return {"lines": []}
+
+    try:
+        rgba = pil_img if pil_img.mode == "RGBA" else pil_img.convert("RGBA")
+        raw_bytes = rgba.tobytes()
+        w_px, h_px = int(rgba.width), int(rgba.height)
+
+        async def _recognize():
+            writer = DataWriter()
+            sb = None
+            buf = None
+            try:
+                writer.write_bytes(raw_bytes)
+                buf = writer.detach_buffer()
+                sb = SoftwareBitmap.create_copy_from_buffer(buf, BitmapPixelFormat.RGBA8, w_px, h_px)
+                res = await _winrt_engine.recognize_async(sb)
+                lines_out = []
+                if res and res.lines:
+                    for ln in res.lines:
+                        words_out = []
+                        ln_text = str(ln.text or "")
+                        if ln.words:
+                            for wd in ln.words:
+                                br = wd.bounding_rect
+                                words_out.append({
+                                    "text": str(wd.text or ""),
+                                    "bounding_rect": {
+                                        "x": float(br.x),
+                                        "y": float(br.y),
+                                        "width": float(br.width),
+                                        "height": float(br.height),
+                                    },
+                                })
+                        lines_out.append({"text": ln_text, "words": words_out})
+                return {"lines": lines_out}
+            finally:
+                try:
+                    if sb is not None and hasattr(sb, "close"):
+                        sb.close()
+                except Exception:
+                    pass
+                try:
+                    if hasattr(writer, "close"):
+                        writer.close()
+                except Exception:
+                    pass
+
+        return _winrt_loop.run_until_complete(_recognize())
+    except Exception:
+        _winocr_disabled = True
+        return {"lines": []}
+
+
 def process_request(engine: RapidOCR, req: dict) -> dict:
     b64 = req.get("imageBase64", "")
     if "," in b64:
@@ -206,27 +402,27 @@ def process_request(engine: RapidOCR, req: dict) -> dict:
     raw_bytes = base64.b64decode(b64)
     img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
 
-    # Düşük çözünürlüklü ekranları LANCZOS ile büyüt ve hafif keskinleştir
-    if img.width <= 520:
-        scale = 3
-    elif img.width < 950:
-        scale = 2
+    # Düşük/orta çözünürlüklü ekranları LANCZOS ile netleştirerek büyüt (~1300-1550 px optimum PP-OCRv6 detayı)
+    if img.width <= 540:
+        up = img.resize((img.width * 3, img.height * 3), Image.Resampling.LANCZOS)
+        up = up.filter(ImageFilter.UnsharpMask(radius=1.05, percent=90, threshold=3))
+    elif img.width < 1150:
+        nw = int(round(img.width * 1.45))
+        nh = int(round(img.height * 1.45))
+        up = img.resize((nw, nh), Image.Resampling.LANCZOS)
+        up = up.filter(ImageFilter.UnsharpMask(radius=0.95, percent=80, threshold=3))
     else:
-        scale = 1
-
-    if scale > 1:
-        up = img.resize((img.width * scale, img.height * scale), Image.Resampling.LANCZOS)
-        up = up.filter(ImageFilter.UnsharpMask(radius=1.1, percent=95, threshold=3))
-    else:
-        up = img
+        up = img.filter(ImageFilter.UnsharpMask(radius=0.8, percent=55, threshold=3))
 
     W, H = float(up.width), float(up.height)
 
     # 1) RapidOCR (PP-OCRv6 DBNet++ metin tespiti + tanıma)
-    rapid_out = engine(up)
+    # DİKKAT: use_cls=False tutulur; aksi halde 180° baş aşağı duran ekranlardaki kutular gizlice çevrilip
+    # yön tespitini yanıltır ve ekran/mesaj sırası baş aşağı kalır!
+    rapid_out = engine(up, use_cls=False)
 
-    # 2) Microsoft Windows Türkçe OCR (tam ekran bağlamsal Türkçe okuma)
-    win_res = winocr.recognize_pil_sync(up, lang="tr")
+    # 2) Microsoft Windows Türkçe OCR (tam ekran bağlamsal Türkçe okuma — dil paketi yoksa sessizce atlanır)
+    win_res = safe_winocr(up)
     win_words = []
     for line in win_res.get("lines", []):
         for w in line.get("words", []):
@@ -279,11 +475,14 @@ def process_request(engine: RapidOCR, req: dict) -> dict:
                         sub = sub.resize((sub.width * 2, sub.height * 2), Image.Resampling.LANCZOS)
                     padded = Image.new("RGB", (sub.width + 40, sub.height + 40), (255, 255, 255))
                     padded.paste(sub, (20, 20))
-                    sub_res = winocr.recognize_pil_sync(padded, lang="tr")
+                    sub_res = safe_winocr(padded)
                     wtxt = " ".join(l.get("text", "") for l in sub_res.get("lines", [])).strip()
 
             fused = fuse_texts(rtxt_str, wtxt, is_chat=is_chat)
             raw_fused = fuse_texts(rtxt_str, wtxt, is_chat=False)
+            if _winocr_disabled:
+                fused = restore_turkish_words(fused)
+                raw_fused = restore_turkish_words(raw_fused)
 
             boxes_out.append({
                 "text": fused,
@@ -300,6 +499,7 @@ def process_request(engine: RapidOCR, req: dict) -> dict:
     boxes_out.sort(key=lambda b: (b["y0"], b["x0"]))
     return {
         "ok": True,
+        "winocrLang": None if _winocr_disabled else _active_winocr_lang,
         "width": up.width,
         "height": up.height,
         "boxes": boxes_out,

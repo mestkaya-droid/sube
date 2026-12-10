@@ -20,6 +20,39 @@ import {
 
 const KRITER_STORAGE_KEY = "s3_inceleme_analiz_kriterleri_v1";
 
+function rotateImageDataUrl(dataUrl, deg) {
+  return new Promise((resolve) => {
+    const cleanDeg = ((Number(deg) || 0) % 360 + 360) % 360;
+    if (!dataUrl || (cleanDeg !== 90 && cleanDeg !== 180 && cleanDeg !== 270)) {
+      return resolve(null);
+    }
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const w = img.naturalWidth || img.width;
+        const h = img.naturalHeight || img.height;
+        const swap = cleanDeg === 90 || cleanDeg === 270;
+        const outW = swap ? h : w;
+        const outH = swap ? w : h;
+        const canvas = document.createElement("canvas");
+        canvas.width = outW;
+        canvas.height = outH;
+        const ctx = canvas.getContext("2d");
+        ctx.translate(outW / 2, outH / 2);
+        ctx.rotate((cleanDeg * Math.PI) / 180);
+        ctx.drawImage(img, -w / 2, -h / 2);
+        const isPng = dataUrl.startsWith("data:image/png");
+        const rotatedUrl = canvas.toDataURL(isPng ? "image/png" : "image/jpeg", 0.92);
+        resolve({ dataUrl: rotatedUrl, width: outW, height: outH });
+      } catch {
+        resolve(null);
+      }
+    };
+    img.onerror = () => resolve(null);
+    img.src = dataUrl;
+  });
+}
+
 function HighlightedText({ segments }) {
   if (!Array.isArray(segments) || segments.length === 0) return null;
   return (
@@ -247,6 +280,8 @@ export default function IncelemeAnalizRaporlama() {
           workingItems[i] = {
             ...it,
             ocrStatus: "done",
+            ocrEngine: data.ocrEngine || "",
+            ocrError: data.ocrError || "",
             screenType: data.screenType || "general_text",
             peerName: data.peerName || data.profile?.displayName || it.peerName || "",
             peerUsername: data.profile?.username || it.peerUsername || "",
@@ -528,7 +563,7 @@ export default function IncelemeAnalizRaporlama() {
         <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
           <div>
             <h2 style={{ margin: 0, fontSize: 20, fontWeight: 700, color: "#ffffff" }}>
-              🔍 İnceleme ve Analiz Raporlama
+              🔍 İmaj İnceleme Raporlama
             </h2>
             <p style={{ margin: "4px 0 0", fontSize: 13, color: "#cbd5e1" }}>
               Word / PDF / Excel İmaj Alma Raporları ile Telefon Ekranı Telegram Görüşmelerinden Sohbet Kaydı Çıkarma ve Kırmızı Kriter Vurgulama
@@ -858,6 +893,24 @@ export default function IncelemeAnalizRaporlama() {
                 style={{ width: "100%", marginTop: 8, textAlign: "left" }}
               >
                 <div style={{ fontSize: 12, fontWeight: 600, color: "#1e40af", marginBottom: 4 }}>{statusText}</div>
+                {(() => {
+                  const lastWithEngine = [...items].reverse().find((x) => x.ocrEngine);
+                  if (!lastWithEngine) return null;
+                  const isFallback = lastWithEngine.ocrEngine === "tesseract-fallback";
+                  return (
+                    <div
+                      style={{
+                        fontSize: 11,
+                        fontWeight: 600,
+                        marginBottom: 4,
+                        color: isFallback ? "#b91c1c" : "#047857",
+                      }}
+                    >
+                      OCR Motoru: {lastWithEngine.ocrEngine}
+                      {lastWithEngine.ocrError ? ` — ${lastWithEngine.ocrError}` : ""}
+                    </div>
+                  );
+                })()}
                 {ocrProgress.total > 0 && (
                   <div style={{ width: "100%", height: 8, background: "#dbeafe", borderRadius: 99, overflow: "hidden" }}>
                     <div
@@ -947,7 +1000,6 @@ export default function IncelemeAnalizRaporlama() {
                 type="text"
                 value={reportMeta.requestingAuthority}
                 onChange={(e) => setReportMeta((p) => ({ ...p, requestingAuthority: e.target.value }))}
-                placeholder="Örn: Erbaa C.Başsavcılığı 2026/5005"
                 style={{ width: "100%", padding: "7px 10px", borderRadius: 7, border: "1px solid #cbd5e1", fontSize: 12.5 }}
               />
             </div>
@@ -959,7 +1011,6 @@ export default function IncelemeAnalizRaporlama() {
                 type="text"
                 value={reportMeta.decisionAuthority}
                 onChange={(e) => setReportMeta((p) => ({ ...p, decisionAuthority: e.target.value }))}
-                placeholder="Örn: Erbaa Sulh Ceza Hâkimliği 2026/2710 D.İş"
                 style={{ width: "100%", padding: "7px 10px", borderRadius: 7, border: "1px solid #cbd5e1", fontSize: 12.5 }}
               />
             </div>
@@ -971,7 +1022,6 @@ export default function IncelemeAnalizRaporlama() {
                 type="text"
                 value={reportMeta.suspectName}
                 onChange={(e) => setReportMeta((p) => ({ ...p, suspectName: e.target.value }))}
-                placeholder="Örn: Emin BAŞARA"
                 style={{ width: "100%", padding: "7px 10px", borderRadius: 7, border: "1px solid #cbd5e1", fontSize: 12.5 }}
               />
             </div>
@@ -995,7 +1045,6 @@ export default function IncelemeAnalizRaporlama() {
                 type="text"
                 value={reportMeta.suspectAccount}
                 onChange={(e) => setReportMeta((p) => ({ ...p, suspectAccount: e.target.value }))}
-                placeholder="Örn: +90 546 535 63 16 • @sex_123457"
                 style={{ width: "100%", padding: "7px 10px", borderRadius: 7, border: "1px solid #cbd5e1", fontSize: 12.5 }}
               />
             </div>
@@ -1397,6 +1446,35 @@ export default function IncelemeAnalizRaporlama() {
                     alt={item.mediaName}
                     style={{ maxWidth: "100%", maxHeight: 425, objectFit: "contain", display: "block" }}
                   />
+                </div>
+                <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res = await rotateImageDataUrl(item.imageDataUrl, 90);
+                      if (!res) return;
+                      setItems((prev) =>
+                        prev.map((x) =>
+                          x.id === item.id
+                            ? { ...x, imageDataUrl: res.dataUrl, width: res.width, height: res.height }
+                            : x
+                        )
+                      );
+                    }}
+                    title="Fotoğrafı saat yönünde 90° döndür (rapor çıktısına da yansır)"
+                    style={{
+                      padding: "3px 9px",
+                      borderRadius: 6,
+                      border: "1px solid #cbd5e1",
+                      background: "#ffffff",
+                      color: "#334155",
+                      fontSize: 11.5,
+                      fontWeight: 600,
+                      cursor: "pointer",
+                    }}
+                  >
+                    ↻ 90° Döndür
+                  </button>
                 </div>
                 {item.forensicMeta && (
                   <div
@@ -1994,7 +2072,7 @@ export default function IncelemeAnalizRaporlama() {
           <div>TOKAT VALİLİĞİ</div>
           <div>İl Emniyet Müdürlüğü — Siber Suçlarla Mücadele Şube Müdürlüğü</div>
           <div>S3 Büro Amirliği</div>
-          <div style={{ fontSize: 17, marginTop: 10, marginBottom: 14 }}>İNCELEME VE ANALİZ RAPORU</div>
+          <div style={{ fontSize: 17, marginTop: 10, marginBottom: 14 }}>İMAJ İNCELEME RAPORU</div>
         </div>
 
         <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12, marginBottom: 16 }}>

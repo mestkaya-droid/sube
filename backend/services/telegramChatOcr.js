@@ -4,6 +4,7 @@
  * Yedek Motor: Yerel Tesseract v7 + @napi-rs/canvas görüntü işleme
  */
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
 const readline = require('readline');
@@ -19,12 +20,79 @@ let modernBridge = null;
 let modernBridgeInitPromise = null;
 let modernBridgeUnavailableUntil = 0;
 let modernReqSeq = 1;
+let lastModernOcrError = '';
+let lastModernPyExe = '';
+// 0 = RapidOCR + Bellek-Güvenli WinRT OCR, 1 = Sadece RapidOCR (--no-winocr), 2 = Tek-Thread Güvenli RapidOCR (--no-winocr --safe-threads)
+let modernWorkerMode = 0;
+
+let ensureLocalPythonPromise = null;
+
+/**
+ * Proje içindeki taşınabilir backend/python_ocr klasörünü, Windows Grup İlkesinin
+ * izin verdiği %LOCALAPPDATA%\Python\pythoncore-3.14-64 konumuna otomatik senkronize eder.
+ */
+function ensureLocalPythonOcr() {
+  if (ensureLocalPythonPromise) return ensureLocalPythonPromise;
+
+  ensureLocalPythonPromise = new Promise((resolve) => {
+    try {
+      const srcDir = path.resolve(__dirname, '../python_ocr');
+      if (!fs.existsSync(path.join(srcDir, 'python.exe'))) {
+        return resolve(false);
+      }
+      const localApp = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+      if (!localApp) return resolve(false);
+
+      const dstDir = path.join(localApp, 'Python', 'pythoncore-3.14-64');
+      const dstExe = path.join(dstDir, 'python.exe');
+      const dstMsvcp = path.join(dstDir, 'msvcp140.dll');
+      const dstModel = path.join(dstDir, 'Lib', 'site-packages', 'rapidocr', 'models', 'PP-OCRv6_rec_small.onnx');
+      const dstOrt = path.join(dstDir, 'Lib', 'site-packages', 'onnxruntime');
+      // VC++ runtime dosyaları (vcruntime140 / msvcp140) kaynak ile hedefte aynı boyutta olmalı;
+      // eski/yeni sürüm karışırsa Python "heap corruption" (0xC0000374) ile çöker.
+      let runtimeMatches = true;
+      for (const dllName of ['vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll']) {
+        try {
+          const s = fs.statSync(path.join(srcDir, dllName));
+          const d = fs.statSync(path.join(dstDir, dllName));
+          if (s.size !== d.size) runtimeMatches = false;
+        } catch {
+          runtimeMatches = false;
+        }
+      }
+      if (runtimeMatches && fs.existsSync(dstExe) && fs.existsSync(dstMsvcp) && fs.existsSync(dstModel) && fs.existsSync(dstOrt)) {
+        return resolve(true);
+      }
+
+      fs.mkdirSync(path.dirname(dstDir), { recursive: true });
+      const proc = spawn(
+        'robocopy',
+        [srcDir, dstDir, '/E', '/IS', '/IT', '/NFL', '/NDL', '/NJH', '/NJS', '/nc', '/ns', '/np'],
+        { windowsHide: true, stdio: 'ignore' }
+      );
+      proc.on('close', () => {
+        ensureLocalPythonPromise = null;
+        resolve(fs.existsSync(dstExe) && fs.existsSync(dstModel));
+      });
+      proc.on('error', () => {
+        ensureLocalPythonPromise = null;
+        resolve(false);
+      });
+    } catch {
+      ensureLocalPythonPromise = null;
+      resolve(false);
+    }
+  });
+
+  return ensureLocalPythonPromise;
+}
 
 function resolvePythonExecutable() {
   const candidates = [];
   if (process.env.PYTHON_PATH) candidates.push(process.env.PYTHON_PATH);
-  const localApp = process.env.LOCALAPPDATA || '';
+  const localApp = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
   if (localApp) {
+    candidates.push(path.join(localApp, 'Python', 'pythoncore-3.14-64', 'python.exe'));
     candidates.push(path.join(localApp, 'Python', 'bin', 'python.exe'));
     for (const root of [path.join(localApp, 'Python'), path.join(localApp, 'Programs', 'Python')]) {
       try {
@@ -39,6 +107,9 @@ function resolvePythonExecutable() {
     }
   }
   candidates.push('C:\\Users\\331533\\AppData\\Local\\Python\\bin\\python.exe');
+  // Grup ilkesi engeli olmayan ortamlar için son yedek
+  candidates.push(path.resolve(__dirname, '../python_ocr/python.exe'));
+  candidates.push(path.resolve(__dirname, '../../python_ocr/python.exe'));
 
   for (const c of candidates) {
     try {
@@ -48,29 +119,48 @@ function resolvePythonExecutable() {
   return 'python';
 }
 
-function getModernOcrBridge() {
-  if (modernBridge && modernBridge.alive) return Promise.resolve(modernBridge);
-  if (Date.now() < modernBridgeUnavailableUntil) return Promise.resolve(null);
+async function getModernOcrBridge() {
+  if (modernBridge && modernBridge.alive) return modernBridge;
+  if (Date.now() < modernBridgeUnavailableUntil) return null;
   if (modernBridgeInitPromise) return modernBridgeInitPromise;
   if (!fs.existsSync(MODERN_WORKER_SCRIPT)) {
     modernBridgeUnavailableUntil = Date.now() + 60_000;
-    return Promise.resolve(null);
+    return null;
   }
+
+  await ensureLocalPythonOcr();
 
   modernBridgeInitPromise = new Promise((resolve) => {
     const pyExe = resolvePythonExecutable();
+    lastModernPyExe = pyExe;
     let settled = false;
     let proc = null;
+    let stderrBuf = '';
 
     try {
-      proc = spawn(pyExe, ['-u', MODERN_WORKER_SCRIPT], {
+      const workerArgs = ['-u', MODERN_WORKER_SCRIPT];
+      if (modernWorkerMode >= 1) workerArgs.push('--no-winocr');
+      if (modernWorkerMode >= 2) workerArgs.push('--safe-threads');
+      proc = spawn(pyExe, workerArgs, {
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
       });
-    } catch {
+    } catch (err) {
+      lastModernOcrError = err?.message || 'Python OCR başlatılamadı';
+      console.error('[ModernOCR spawn hatası]:', pyExe, lastModernOcrError);
       modernBridgeUnavailableUntil = Date.now() + 60_000;
       modernBridgeInitPromise = null;
       return resolve(null);
+    }
+
+    if (proc.stderr) {
+      proc.stderr.on('data', (chunk) => {
+        const s = String(chunk || '').trim();
+        if (s) {
+          stderrBuf = (stderrBuf + '\n' + s).slice(-800);
+          lastModernOcrError = stderrBuf.trim();
+        }
+      });
     }
 
     const pending = new Map();
@@ -96,12 +186,14 @@ function getModernOcrBridge() {
     const startupTimer = setTimeout(() => {
       if (!settled) {
         settled = true;
+        lastModernOcrError = lastModernOcrError || 'Modern OCR başlatma zaman aşımı (45 sn)';
+        console.error('[ModernOCR timeout]:', lastModernPyExe, lastModernOcrError);
         try { proc.kill(); } catch {}
         modernBridgeUnavailableUntil = Date.now() + 30_000;
         modernBridgeInitPromise = null;
         resolve(null);
       }
-    }, 25000);
+    }, 45000);
 
     const rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
     rl.on('line', (line) => {
@@ -131,7 +223,13 @@ function getModernOcrBridge() {
       }
     });
 
-    const cleanup = () => {
+    const cleanup = (errOrCode) => {
+      if (errOrCode && typeof errOrCode === 'object' && errOrCode.message) {
+        lastModernOcrError = errOrCode.message;
+        console.error('[ModernOCR process hatası]:', lastModernPyExe, errOrCode.message);
+      } else if (typeof errOrCode === 'number' && errOrCode !== 0 && !lastModernOcrError) {
+        lastModernOcrError = `Python OCR çıkış kodu: ${errOrCode}`;
+      }
       bridge.alive = false;
       if (modernBridge === bridge) modernBridge = null;
       for (const [, entry] of pending.entries()) {
@@ -162,17 +260,38 @@ process.on('exit', () => {
 });
 
 async function runModernOcrCanvas(screenCanvas, isChat = true) {
-  const bridge = await getModernOcrBridge();
-  if (!bridge) return null;
-  try {
-    const pngBuf = screenCanvas.toBuffer('image/png');
-    return await bridge.request({
-      imageBase64: pngBuf.toString('base64'),
-      isChat,
-    });
-  } catch {
-    return null;
+  let pngBase64 = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const bridge = await getModernOcrBridge();
+    if (!bridge) {
+      if (modernWorkerMode < 2) {
+        modernWorkerMode++;
+        modernBridgeUnavailableUntil = 0;
+        continue;
+      }
+      return null;
+    }
+    try {
+      if (!pngBase64) {
+        pngBase64 = screenCanvas.toBuffer('image/png').toString('base64');
+      }
+      return await bridge.request({
+        imageBase64: pngBase64,
+        isChat,
+      });
+    } catch (err) {
+      // Süreç native çökme (örn. eski Windows'ta 0xC0000374) yaşadıysa bir üst güvenli moda geçip aynı görseli anında tekrar oku
+      if (!bridge.alive && modernWorkerMode < 2) {
+        console.warn(`[ModernOCR] Mod ${modernWorkerMode} çöktü (${lastModernOcrError || err?.message}), Mod ${modernWorkerMode + 1} ile yeniden deneniyor...`);
+        modernWorkerMode++;
+        modernBridgeUnavailableUntil = 0;
+        shutdownModernOcrBridge();
+        continue;
+      }
+      return null;
+    }
   }
+  return null;
 }
 
 let sharedWorkerPromise = null;
@@ -223,14 +342,31 @@ function fitLine(pts) {
 }
 
 function rotateCanvas(srcCanvas, deg) {
+  const cleanDeg = ((Number(deg) || 0) % 360 + 360) % 360;
   const w = srcCanvas.width;
   const h = srcCanvas.height;
-  const out = createCanvas(h, w);
+  const swap = cleanDeg === 90 || cleanDeg === 270;
+  const out = createCanvas(swap ? h : w, swap ? w : h);
   const ctx = out.getContext('2d');
   ctx.translate(out.width / 2, out.height / 2);
-  ctx.rotate((deg * Math.PI) / 180);
+  ctx.rotate((cleanDeg * Math.PI) / 180);
   ctx.drawImage(srcCanvas, -w / 2, -h / 2);
   return out;
+}
+
+function flipScreenObject180(srcObj, newRotationDeg) {
+  const flippedCanvas = rotateCanvas(srcObj.canvas, 180);
+  const flippedCtx = flippedCanvas.getContext('2d');
+  const flippedData = flippedCtx.getImageData(0, 0, flippedCanvas.width, flippedCanvas.height).data;
+  return {
+    ...srcObj,
+    canvas: flippedCanvas,
+    ctx: flippedCtx,
+    data: flippedData,
+    width: flippedCanvas.width,
+    height: flippedCanvas.height,
+    rotationDeg: newRotationDeg,
+  };
 }
 
 function tryRectifyVerticalPhone(srcCanvas) {
@@ -370,40 +506,67 @@ function tryRectifyVerticalPhone(srcCanvas) {
       const minSideY = usedPts.reduce((acc, p) => Math.min(acc, p.y), H);
       const maxSideY = usedPts.reduce((acc, p) => Math.max(acc, p.y), 0);
 
-      let sy0 = Math.max(0, minSideY - Math.round(H * 0.14));
-      for (let y = sy0; y < Math.min(minSideY, Math.floor(H * 0.35)); y++) {
-        const mx = Math.floor(((lineL.slope * y + lineL.intercept) + (lineR.slope * y + lineR.intercept)) / 2);
-        let lumSum = 0, cnt = 0;
-        for (let dx = -20; dx <= 20; dx += 4) {
-          const xx = Math.min(W - 1, Math.max(0, mx + dx));
+      // Satırın ekran genişliği boyunca (%82+) koyu telefon çerçevesi olup olmadığını ölçer.
+      // (Böylece sohbet içindeki tek taraflı koyu fotoğraf/video kareleri telefonun üst/alt çerçevesi sanılmaz!)
+      const isBezelRowAt = (y) => {
+        const lxAt = Math.max(0, Math.floor(lineL.slope * y + lineL.intercept));
+        const rxAt = Math.min(W - 1, Math.ceil(lineR.slope * y + lineR.intercept));
+        const span = rxAt - lxAt;
+        if (span < 40) return false;
+        const xStart = lxAt + Math.floor(span * 0.08);
+        const xEnd = rxAt - Math.floor(span * 0.08);
+        const step = Math.max(2, Math.floor((xEnd - xStart) / 24));
+        let darkCnt = 0;
+        let totalCnt = 0;
+        let lumSum = 0;
+        for (let xx = xStart; xx <= xEnd; xx += step) {
           const idx = (y * W + xx) * 4;
-          lumSum += 0.299 * fullData[idx] + 0.587 * fullData[idx + 1] + 0.114 * fullData[idx + 2];
-          cnt++;
+          const lum = 0.299 * fullData[idx] + 0.587 * fullData[idx + 1] + 0.114 * fullData[idx + 2];
+          lumSum += lum;
+          totalCnt++;
+          if (lum < 74) darkCnt++;
         }
-        if (lumSum / cnt < 68) sy0 = y + 3;
+        return totalCnt > 0 && darkCnt / totalCnt >= 0.82 && lumSum / totalCnt < 64;
+      };
+
+      // Üst ekran sınırı (sy0): üstten aşağıya kağıt -> üst siyah çerçeve -> aydınlık ekran geçişini bul
+      let sy0 = 0;
+      const topSearchMax = Math.min(minSideY, Math.floor(H * 0.28));
+      let seenTopBezel = false;
+      for (let y = 0; y < topSearchMax; y++) {
+        if (isBezelRowAt(y)) {
+          seenTopBezel = true;
+          sy0 = y + 2;
+        } else if (seenTopBezel) {
+          if (y + 3 < topSearchMax && !isBezelRowAt(y + 2) && !isBezelRowAt(y + 3)) {
+            sy0 = y;
+            break;
+          }
+        }
       }
 
-      let ey = Math.min(H, maxSideY + Math.round(H * 0.14));
-      for (let y = Math.max(sy0 + Math.floor(H * 0.25), Math.floor(maxSideY * 0.88)); y < Math.min(H, maxSideY + Math.round(H * 0.16)); y++) {
-        const mx = Math.floor(((lineL.slope * y + lineL.intercept) + (lineR.slope * y + lineR.intercept)) / 2);
-        let lumSum = 0, cnt = 0;
-        for (let dx = -20; dx <= 20; dx += 4) {
-          const xx = Math.min(W - 1, Math.max(0, mx + dx));
-          const idx = (y * W + xx) * 4;
-          lumSum += 0.299 * fullData[idx] + 0.587 * fullData[idx + 1] + 0.114 * fullData[idx + 2];
-          cnt++;
-        }
-        if (lumSum / cnt < 62) {
-          ey = y - 3;
-          break;
+      // Alt ekran sınırı (ey): AŞAĞIDAN YUKARIYA kağıt -> alt siyah çerçeve -> aydınlık ekran geçişini bul!
+      let ey = H - 1;
+      const bottomSearchMin = Math.max(Math.floor(H * 0.72), maxSideY - Math.round(H * 0.04));
+      let seenBottomBezel = false;
+      for (let y = H - 2; y >= bottomSearchMin; y--) {
+        if (isBezelRowAt(y)) {
+          seenBottomBezel = true;
+          ey = y - 2;
+        } else if (seenBottomBezel) {
+          if (y - 3 >= bottomSearchMin && !isBezelRowAt(y - 2) && !isBezelRowAt(y - 3)) {
+            ey = y;
+            break;
+          }
         }
       }
 
       const midY = (sy0 + ey) / 2;
       const rawScreenW = Math.max(80, (lineR.slope * midY + lineR.intercept) - (lineL.slope * midY + lineL.intercept));
       const rawScreenH = Math.max(120, ey - sy0);
-      const sw = 440;
-      const sh = Math.max(200, Math.round(rawScreenH * (sw / rawScreenW)));
+      // Yüksek çözünürlüklü ekran doğrultma (eski sabit 440px küçültmesi harfleri ve ":" işaretini bulandırıyordu)
+      const sw = Math.max(920, Math.min(1320, Math.round(rawScreenW * 1.35)));
+      const sh = Math.max(420, Math.round(rawScreenH * (sw / rawScreenW)));
 
       const sc = createCanvas(sw, sh);
       const sctx = sc.getContext('2d');
@@ -441,10 +604,12 @@ function tryRectifyVerticalPhone(srcCanvas) {
         }
       }
       sctx.putImageData(simg, 0, 0);
+      applyGentleUnsharp(sctx, sw, sh, 0.22);
+      const sharpData = sctx.getImageData(0, 0, sw, sh).data;
       return {
         canvas: sc,
         ctx: sctx,
-        data: sdata,
+        data: sharpData,
         width: sw,
         height: sh,
         isPhonePhoto: true,
@@ -491,7 +656,7 @@ function detectAndRectifyPhoneScreen(img) {
   const rawW = img.width;
   const rawH = img.height;
   // Düşük çözünürlüklü (ör. 640x480 Word içi) görsellerin önce çözünürlüğünü 2x yükseltip hafifçe keskinleştir
-  const preScale = rawW < 1000 ? 2 : 1;
+  const preScale = rawW < 1350 ? 2 : 1;
   const W = rawW * preScale;
   const H = rawH * preScale;
   const c0 = createCanvas(W, H);
@@ -504,8 +669,10 @@ function detectAndRectifyPhoneScreen(img) {
   }
 
   const upright = tryRectifyVerticalPhone(c0);
+  upright.rotationDeg = 0;
   const c90 = rotateCanvas(c0, 90);
   const res90 = tryRectifyVerticalPhone(c90);
+  res90.rotationDeg = 90;
 
   // Eğer dikey taramada telefon bulunamadıysa VEYA 90° döndürülmüş halde dikey çerçeve uzunluğu belirgin şekilde daha uzunsa (yan çekim telefon!)
   const isSideways =
@@ -516,9 +683,15 @@ function detectAndRectifyPhoneScreen(img) {
   if (isSideways) {
     const c270 = rotateCanvas(c0, 270);
     const res270 = tryRectifyVerticalPhone(c270);
+    res270.rotationDeg = 270;
+    // res270 çerçeve gölgesi nedeniyle isPhonePhoto kaçırsa bile res90 ekranının 180° çevrilmiş ikizini mutlaka aday yap
+    const alt270 =
+      res270.isPhonePhoto && res270.aspect >= 1.2
+        ? res270
+        : flipScreenObject180(res90, 270);
     return {
       primary: res90,
-      rotatedCandidates: res270.isPhonePhoto ? [res90, res270] : null,
+      rotatedCandidates: [res90, alt270],
     };
   }
 
@@ -1378,8 +1551,14 @@ function cleanModernBubbleText(raw) {
     .replace(/\s+[çc✓✔vV][,.]$/, '')
     .trim();
 
-  // Yalnızca dış çekim kamerasında nokta bulanıklığından kaynaklanan kesin Türkçe harf düzeltmeleri (çeviri/yorumlama YOK)
+  // Yalnızca dış çekim kamerasında nokta/çizgi bulanıklığından kaynaklanan kesin temizlik ve Türkçe harf düzeltmeleri
   t = t
+    // Sonda kalmış OCR saat/okundu tiki kalıntıları ("Efendim Q1:50", "At 02 17", "Sonra D1:53") — önünde en az bir kelime varsa sil!
+    .replace(/^(.+?[A-Za-zÇĞİÖŞÜçğıöşü?])\s+(?:[012QDOoCG][0-9lIi]\s*[:./-]\s*[0-5oO][0-9oO]|[0QDOo]\d\s+[0-5]\d)[\s✓✔vV/,.'"-]*$/, '$1')
+    // Telegram dikey yanıt (reply) çizgisinin "|" satır başında tek başına kalması veya "Video gat seri" yapışması
+    .replace(/^[|I]\s+(?=[A-ZÇĞİÖŞÜ])/, '')
+    .replace(/\bVideo\s+gat\s+seri\b/gi, 'Video at seri')
+    .replace(/\balsun\b/gi, 'olsun')
     .replace(/^Abl$/g, 'Abi')
     .replace(/(^|\s)Hip(?=\s|$)/g, '$1Hıp')
     .replace(/(^|\s)Şimndi(?=\s|$)/gi, '$1Şimdi')
@@ -1413,7 +1592,7 @@ function hasContinuousBubbleBetween(sdata, sw, sh, side, prevY1, currY0) {
   if (y1 <= y0) return true;
   const x0 = side === 'left' ? Math.floor(sw * 0.06) : Math.floor(sw * 0.72);
   const x1 = side === 'left' ? Math.floor(sw * 0.24) : Math.floor(sw * 0.92);
-  const refY = Math.max(0, y0 - 4);
+  const refY = Math.max(0, y0 - Math.max(4, Math.round(sh * 0.005)));
   let refSum = 0, refCnt = 0;
   for (let x = x0; x <= x1; x += 3) {
     const idx = (refY * sw + x) * 4;
@@ -1434,27 +1613,200 @@ function hasContinuousBubbleBetween(sdata, sw, sh, side, prevY1, currY0) {
   return true;
 }
 
+const MEDIA_BADGE_OR_WATERMARK_RE =
+  /^(?:\d{1,4}\s*[.,:]\s*\d{1,3}\s*(?:mb|kb|gb|nd|nb|md|sn|s)?|\d{1,3}\s*(?:mb|kb|gb)|hd|sd|gif|share|play)$/i;
+const WATERMARK_DOMAIN_RE = /\b(?:bandicam|capcut|inshot|kinemaster|vivavideo|screen\s*recorder)\b/i;
+const FORWARDED_HEADER_RE = /(?:[şs]uradan\s*[ıi1l]let|[ıi1l]let[ıi1l]ld[ıi1l]|forwarded\s*from|\bnadn\s+[a-zçğıöşü]{2,})/i;
+
+function computeScreenMeanLum(sdata, sw, sh) {
+  let sum = 0;
+  let cnt = 0;
+  const yStart = Math.floor(sh * 0.08);
+  const yEnd = Math.floor(sh * 0.88);
+  for (let y = yStart; y < yEnd; y += 6) {
+    for (let x = 8; x < sw - 8; x += 6) {
+      const idx = (y * sw + x) * 4;
+      sum += 0.299 * sdata[idx] + 0.587 * sdata[idx + 1] + 0.114 * sdata[idx + 2];
+      cnt++;
+    }
+  }
+  return cnt > 0 ? sum / cnt : 140;
+}
+
+function isTelegramLightBubblePixel(r, g, b, lum) {
+  // 1) Sol beyaz balon (nötr açık beyaz/gri — dış çekim gölgesi dahil)
+  const isWhiteBubble =
+    lum >= 172 &&
+    Math.abs(r - g) <= 24 &&
+    Math.abs(g - b) <= 28 &&
+    Math.abs(r - b) <= 30;
+  if (isWhiteBubble) return true;
+  // 2) Sağ açık pastel yeşil balon
+  const isGreenBubble =
+    lum >= 166 &&
+    g >= r - 6 &&
+    g >= b + 7 &&
+    r >= b - 10 &&
+    g - b <= 76;
+  return isGreenBubble;
+}
+
+/**
+ * Kutunun hemen dışındaki çerçeve halkasını (outer ring) ve iç kontrast yönünü inceleyerek
+ * gerçek bir Telegram metin balonu mu yoksa fotoğraf/video içi yazı mı olduğunu tespit eder.
+ * (Siyah videodaki kalın beyaz yazıların iç kutusu parlak olsa da dış halkası siyahtır -> kesin elenir!)
+ */
+function isInsideMediaThumbnail(sdata, sw, sh, box, isLightTheme) {
+  const ix0 = Math.max(0, Math.floor(box.x0 * sw));
+  const ix1 = Math.min(sw - 1, Math.ceil(box.x1 * sw));
+  const iy0 = Math.max(0, Math.floor(box.y0 * sh));
+  const iy1 = Math.min(sh - 1, Math.ceil(box.y1 * sh));
+  if (ix1 <= ix0 || iy1 <= iy0) return false;
+
+  const marginX = Math.max(6, Math.round(sw * 0.011));
+  const marginY = Math.max(4, Math.round(sh * 0.0045));
+  const ox0 = Math.max(0, ix0 - marginX);
+  const ox1 = Math.min(sw - 1, ix1 + marginX);
+  const oy0 = Math.max(0, iy0 - marginY);
+  const oy1 = Math.min(sh - 1, iy1 + marginY);
+
+  const ringLums = [];
+  let bubbleMatchCnt = 0;
+  let ringTotal = 0;
+  const rStepX = Math.max(1, Math.floor((ox1 - ox0) / 24));
+  const rStepY = Math.max(1, Math.floor((oy1 - oy0) / 14));
+
+  for (let y = oy0; y <= oy1; y += rStepY) {
+    for (let x = ox0; x <= ox1; x += rStepX) {
+      // İç yazı kutusunun kendisini atla; sadece harflerin dışındaki balon dolgu halkasını ölç
+      if (x >= ix0 && x <= ix1 && y >= iy0 && y <= iy1) continue;
+      const idx = (y * sw + x) * 4;
+      const r = sdata[idx];
+      const g = sdata[idx + 1];
+      const b = sdata[idx + 2];
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      ringLums.push(lum);
+      ringTotal++;
+      if (isTelegramLightBubblePixel(r, g, b, lum)) {
+        bubbleMatchCnt++;
+      }
+    }
+  }
+
+  const innerLums = [];
+  const iStepX = Math.max(1, Math.floor((ix1 - ix0) / 20));
+  const iStepY = Math.max(1, Math.floor((iy1 - iy0) / 10));
+  for (let y = iy0; y <= iy1; y += iStepY) {
+    for (let x = ix0; x <= ix1; x += iStepX) {
+      const idx = (y * sw + x) * 4;
+      const lum = 0.299 * sdata[idx] + 0.587 * sdata[idx + 1] + 0.114 * sdata[idx + 2];
+      innerLums.push(lum);
+    }
+  }
+
+  if (ringTotal < 8 || innerLums.length < 6) return false;
+
+  ringLums.sort((a, b) => a - b);
+  innerLums.sort((a, b) => a - b);
+
+  // Halkanın %60'ıncı yüzdeliği (balon kenarı duvar kağıdına taşsa bile balon içi parlaklığı temsil eder)
+  const ringBgLum = ringLums[Math.min(ringLums.length - 1, Math.floor(ringLums.length * 0.60))];
+  const innerDarkLum = innerLums[Math.floor(innerLums.length * 0.15)];
+  const innerBrightLum = innerLums[Math.min(innerLums.length - 1, Math.floor(innerLums.length * 0.88))];
+  const bubbleColorRatio = bubbleMatchCnt / ringTotal;
+
+  if (isLightTheme) {
+    // 1) Dış halka koyuysa (siyah videodaki beyaz "HAS" yazısı veya siyah kapsüldeki beyaz video süresi) kesin medyadır
+    if (ringBgLum < 162) {
+      return true;
+    }
+    // 2) Ters kontrast: İç yazı pikselleri dış halkadan belirgin şekilde daha parlaksa (koyu resim üstü beyaz yazı)
+    if (innerBrightLum > ringBgLum + 24 && ringBgLum < 195) {
+      return true;
+    }
+    // 3) Dış halkada beyaz veya açık yeşil Telegram balon rengi oranı çok düşükse (ten rengi/renkli fotoğraf yüzeyi)
+    if (bubbleColorRatio < 0.36) {
+      return true;
+    }
+    // 4) Gerçek metin balonunda koyu mürekkep harfler bulunur (arka plan ile koyu harf arasında kontrast olmalı)
+    if (ringBgLum - innerDarkLum < 14) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Bir kutunun ("Şuradan iletildi / İsim" başlığının) hemen altında doğrudan fotoğraf veya video karesi
+ * başlayıp başlamadığını tespit eder.
+ */
+function hasAttachedMediaBlockBelow(sdata, sw, sh, box) {
+  const yStart = Math.min(sh - 1, Math.floor((box.y1 + 0.010) * sh));
+  const yEnd = Math.min(sh - 1, Math.floor((box.y1 + 0.085) * sh));
+  if (yEnd - yStart < 10) return false;
+
+  const isLeftCol = (box.x0 + box.x1) * 0.5 < 0.5;
+  const xStart = Math.floor(sw * (isLeftCol ? 0.06 : 0.56));
+  const xEnd = Math.floor(sw * (isLeftCol ? 0.42 : 0.94));
+  if (xEnd <= xStart) return false;
+
+  let mediaPixels = 0;
+  let bubblePixels = 0;
+  let total = 0;
+  const stepX = Math.max(2, Math.floor((xEnd - xStart) / 18));
+  const stepY = Math.max(2, Math.floor((yEnd - yStart) / 14));
+
+  for (let y = yStart; y <= yEnd; y += stepY) {
+    for (let x = xStart; x <= xEnd; x += stepX) {
+      const idx = (y * sw + x) * 4;
+      const r = sdata[idx];
+      const g = sdata[idx + 1];
+      const b = sdata[idx + 2];
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      total++;
+      if (isTelegramLightBubblePixel(r, g, b, lum)) {
+        bubblePixels++;
+      } else if (lum < 138 || (r - b > 34 && r - g > 10) || (b - g > 24 && b - r > 24)) {
+        // Koyu video, sıcak ten rengi/oda fotoğrafı veya mavi fotoğraf karesi
+        mediaPixels++;
+      }
+    }
+  }
+
+  return total > 0 && mediaPixels / total >= 0.42 && bubblePixels / total < 0.25;
+}
+
 function extractTelegramChatWithModernOcr(screenObj, modernRes) {
   const { data: sdata, width: sw, height: sh } = screenObj;
   const boxes = Array.isArray(modernRes?.boxes) ? modernRes.boxes : [];
+  const screenMeanLum = computeScreenMeanLum(sdata, sw, sh);
+  const isLightTheme = screenMeanLum > 95;
 
-  // 1) Üst Başlıktan Karşı Taraf Adı (y0 < 0.048, yatayda ortalı; "<" geri okunu ve sağdaki "BA" avatar harfini otomatik dışlar!)
+  // 1) Üst Başlıktan Karşı Taraf Adı (y0 < 0.048, yatayda ortalı; video boyutu rozetlerini ve avatar harfini dışlar!)
   let peerName = '';
-  const headerCandidates = boxes.filter(
-    (b) =>
-      b.y0 < 0.048 &&
-      b.x0 >= 0.20 &&
-      b.x1 <= 0.80 &&
-      b.rawText &&
-      !/son\s*g[öo]|yak[ıi]nlarda|beklen|beken|bakon|çevrimiçi|yaz[ıi]yor|\d+\s*üye|\d+\s*abone/i.test(b.rawText)
-  );
+  const headerCandidates = boxes.filter((b) => {
+    if (b.y0 >= 0.048 || b.x0 < 0.24 || b.x1 > 0.78 || !b.rawText) return false;
+    const midX = (b.x0 + b.x1) * 0.5;
+    if (midX < 0.34 || midX > 0.66) return false;
+    if (/son\s*g[öo]|yak[ıi]nlarda|beklen|beken|bakon|çevrimiçi|yaz[ıi]yor|\d+\s*üye|\d+\s*abone/i.test(b.rawText)) {
+      return false;
+    }
+    if (isInsideMediaThumbnail(sdata, sw, sh, b, isLightTheme)) return false;
+    return true;
+  });
   headerCandidates.sort((a, b) => a.y0 - b.y0);
   for (const hc of headerCandidates) {
     const cleaned = String(hc.rawText || '')
       .replace(/^[^A-Za-zÇĞİÖŞÜçğıöşü0-9@+]+/, '')
       .replace(/[^A-Za-zÇĞİÖŞÜçğıöşü0-9_. ]+$/, '')
       .trim();
-    if (cleaned.length >= 2 && /[A-Za-zÇĞİÖŞÜçğıöşü]{2,}/.test(cleaned)) {
+    if (
+      cleaned.length >= 2 &&
+      /[A-Za-zÇĞİÖŞÜçğıöşü]{2,}/.test(cleaned) &&
+      !MEDIA_BADGE_OR_WATERMARK_RE.test(cleaned) &&
+      !/^\d+[.,:]\d+/.test(cleaned)
+    ) {
       peerName = cleaned;
       break;
     }
@@ -1480,11 +1832,13 @@ function extractTelegramChatWithModernOcr(screenObj, modernRes) {
     }
   }
 
-  // 3) Alt "Mesaj yazın" giriş çubuğu ve sonrasını hariç tut
-  const inputBox = boxes.find((b) => b.y0 >= 0.83 && /mesaj\s*yaz/i.test(b.rawText || ''));
-  const chatMaxY = inputBox ? inputBox.y0 - 0.008 : 0.895;
+  // 3) Alt "Mesaj yazın" giriş çubuğu ve sonrasını hariç tut (giriş çubuğunun hemen üstündeki son balonu kesme)
+  const inputBox = boxes.find((b) => b.y0 >= 0.84 && /mesaj\s*yaz/i.test(b.rawText || ''));
+  const chatMaxY = inputBox ? inputBox.y0 - 0.006 : 0.928;
 
   const rawMsgs = [];
+  let lastForwardHeader = null;
+
   for (const b of boxes) {
     if (b.y0 < chatMinY || b.y0 >= chatMaxY) continue;
     // Başlık altındaki "ağ bekleniyor.." / "son görülme" alt satırı bazen 0.048..0.055'e sarkabilir
@@ -1537,6 +1891,33 @@ function extractTelegramChatWithModernOcr(screenObj, modernRes) {
     const txt = cleanModernBubbleText(b.text);
     if (!txt || !/[A-Za-zÇĞİÖŞÜçğıöşü0-9?]/.test(txt)) continue;
 
+    // İletilen fotoğraf/videonun üstündeki "Şuradan iletildi / İsim" başlık şeridini atla
+    if (FORWARDED_HEADER_RE.test(txt) || FORWARDED_HEADER_RE.test(rawT)) {
+      lastForwardHeader = { y1: b.y1, x0: b.x0 };
+      continue;
+    }
+    if (
+      lastForwardHeader &&
+      b.y0 >= lastForwardHeader.y1 - 0.006 &&
+      b.y0 - lastForwardHeader.y1 < 0.034 &&
+      Math.abs(b.x0 - lastForwardHeader.x0) < 0.10 &&
+      hasAttachedMediaBlockBelow(sdata, sw, sh, b)
+    ) {
+      continue;
+    }
+
+    // Mesaj içinde gönderilmiş fotoğraf/video karelerinin üzerindeki süre/boyut rozetlerini, filigranları ve resim içi yazıları atla
+    if (MEDIA_BADGE_OR_WATERMARK_RE.test(txt.trim()) || WATERMARK_DOMAIN_RE.test(txt)) {
+      continue;
+    }
+    if (isInsideMediaThumbnail(sdata, sw, sh, b, isLightTheme)) {
+      continue;
+    }
+
+    // Alt giriş çubuğu ("Mesaj yazın" soluk okunduğunda kalabilecek tek harf/ikon kalıntıları) ve kaydırma okunu atla
+    if (b.y0 > 0.905 && (txt.length <= 2 || /mesaj|yaz[ıi]n/i.test(txt))) {
+      continue;
+    }
     // Sağ alt köşedeki aşağı kaydırma oku ("v", "⌄", "0") gürültüsünü atla ("Ne", "?" gibi gerçek mesajları koru)
     if (b.y0 > 0.80 && b.x0 > 0.83 && txt.length <= 2 && !/^(?:ne|ok|he|ha|ya|at|al|\?|\d{2})$/i.test(txt)) {
       continue;
@@ -1589,7 +1970,9 @@ function extractTelegramChatWithModernOcr(screenObj, modernRes) {
     merged.push(m);
   }
 
-  const messages = merged.map(({ side, time, text, yRatio }) => ({ side, time, text, yRatio }));
+  const messages = merged
+    .map(({ side, time, text, yRatio }) => ({ side, time, text: cleanModernBubbleText(text), yRatio }))
+    .filter((m) => Boolean(m.text));
   return { peerName, messages };
 }
 
@@ -1612,18 +1995,72 @@ function modernResToLines(modernRes) {
   };
 }
 
-function scoreOrientationLines(ocrObj) {
+function scoreOrientationLines(ocrObj, modernRes = null) {
+  const lines = ocrObj?.lines || [];
   const txt = ocrObj?.fullText || '';
-  const hintBonus = /mesaj\s*yaz|son\s*g[öo]|beklen|kullan[ıi]c[ıi]|hakk[ıi]nda|profilim|gruplar|imei|ki[şs]ilere\s*ekle/i.test(txt) ? 450 : 0;
-  const wordBonus = (ocrObj?.lines || []).reduce((acc, l) => {
-    const words = String(l.text || '').split(/\s+/).filter((w) => /^[A-Za-zÇĞİÖŞÜçğıöşü]{3,}$/.test(w));
-    return acc + words.length * 15;
-  }, 0);
-  const totalChars = (ocrObj?.lines || []).reduce(
-    (acc, l) => acc + String(l.text || '').replace(/[^A-Za-zÇĞİÖŞÜçğıöşü0-9]/g, '').length,
+  const hintBonus =
+    /mesaj\s*yaz|son\s*g[öo]|beklen|kullan[ıi]c[ıi]|hakk[ıi]nda|kapasite|kullan[ıi]labilir|profilim|gruplar|imei|ki[şs]ilere\s*ekle|[çc]evrimi[çc]i/i.test(
+      txt
+    )
+      ? 450
+      : 0;
+
+  let uiPosScore = 0;
+  let highConfScore = 0;
+  let wordBonus = 0;
+  let totalChars = 0;
+
+  for (const l of lines) {
+    const lineStr = String(l.text || '');
+    const conf = typeof l.confidence === 'number' ? l.confidence : 80;
+    const weight = conf >= 82 ? 1.4 : conf >= 68 ? 0.8 : 0.15;
+    const words = lineStr.split(/\s+/).filter((w) => /^[A-Za-zÇĞİÖŞÜçğıöşü]{3,}$/.test(w));
+    wordBonus += Math.round(words.length * 18 * weight);
+    const alnumLen = lineStr.replace(/[^A-Za-zÇĞİÖŞÜçğıöşü0-9]/g, '').length;
+    totalChars += Math.round(alnumLen * weight);
+    if (conf >= 84 && words.length > 0) {
+      highConfScore += words.length * 22;
+    }
+
+    // Ekran anatomisi kontrolü: üstte olması gereken başlıklar altta çıkarsa (veya "Mesaj yazın" üstte çıkarsa) baş aşağıdır!
+    const yMid = typeof l.y0 === 'number' && typeof l.y1 === 'number' ? (l.y0 + l.y1) * 0.5 : 0.5;
+    if (/mesaj\s*yaz/i.test(lineStr)) {
+      uiPosScore += yMid > 0.65 ? 380 : yMid < 0.35 ? -500 : 0;
+    }
+    if (/son\s*g[öo]r[üu]lme|[çc]evrimi[çc]i|^hakk[ıi]nda$/i.test(lineStr.trim())) {
+      uiPosScore += yMid < 0.35 ? 350 : yMid > 0.68 ? -450 : 0;
+    }
+  }
+
+  let winOcrBonus = 0;
+  if (modernRes && Array.isArray(modernRes.boxes)) {
+    for (const b of modernRes.boxes) {
+      const wt = String(b.winText || '').trim();
+      if (wt.length >= 3 && /[A-Za-zÇĞİÖŞÜçğıöşü]{3,}/.test(wt)) {
+        winOcrBonus += 28;
+      }
+    }
+  }
+
+  return hintBonus + uiPosScore + highConfScore + wordBonus + totalChars + winOcrBonus;
+}
+
+function shouldCheck180Flip(ocrObj) {
+  const lines = ocrObj?.lines || [];
+  if (lines.length === 0) return true;
+  const avgConf = lines.reduce((s, l) => s + (typeof l.confidence === 'number' ? l.confidence : 80), 0) / lines.length;
+  if (avgConf < 78) return true;
+  for (const l of lines) {
+    const lineStr = String(l.text || '');
+    const yMid = typeof l.y0 === 'number' && typeof l.y1 === 'number' ? (l.y0 + l.y1) * 0.5 : 0.5;
+    if (/mesaj\s*yaz/i.test(lineStr) && yMid < 0.35) return true;
+    if (/son\s*g[öo]r[üu]lme|^hakk[ıi]nda$/i.test(lineStr.trim()) && yMid > 0.68) return true;
+  }
+  const cleanWords = lines.reduce(
+    (s, l) => s + String(l.text || '').split(/\s+/).filter((w) => /^[A-Za-zÇĞİÖŞÜçğıöşü]{3,}$/.test(w)).length,
     0
   );
-  return hintBonus + wordBonus + totalChars;
+  return cleanWords <= 1;
 }
 
 // ─── 7. Ana Giriş Noktası: Tekil Görsel Analizi ─────────────────────────────
@@ -1643,8 +2080,19 @@ async function analyzeEvidenceImage(imageBuffer) {
         const altModern = await runModernOcrCanvas(rotatedCandidates[1].canvas, true);
         if (altModern && altModern.ok) {
           const altFull = modernResToLines(altModern);
-          if (scoreOrientationLines(altFull) > scoreOrientationLines(fullOcr)) {
+          if (scoreOrientationLines(altFull, altModern) > scoreOrientationLines(fullOcr, modernRes)) {
             screenObj = rotatedCandidates[1];
+            modernRes = altModern;
+            fullOcr = altFull;
+          }
+        }
+      } else if (shouldCheck180Flip(fullOcr)) {
+        const cand180 = flipScreenObject180(screenObj, ((screenObj.rotationDeg || 0) + 180) % 360);
+        const altModern = await runModernOcrCanvas(cand180.canvas, true);
+        if (altModern && altModern.ok) {
+          const altFull = modernResToLines(altModern);
+          if (scoreOrientationLines(altFull, altModern) > scoreOrientationLines(fullOcr, modernRes) + 25) {
+            screenObj = cand180;
             modernRes = altModern;
             fullOcr = altFull;
           }
@@ -1661,12 +2109,17 @@ async function analyzeEvidenceImage(imageBuffer) {
         (wallpaperScore >= 0.14 || hasChatInputHint) &&
         !(parsed.screenType === 'telegram_profile' && wallpaperScore < 0.14);
 
+      const engineLabel = modernRes.winocrLang
+        ? `rapidocr+winocr(${modernRes.winocrLang})`
+        : 'rapidocr-only';
+
       if (isLikelyChat) {
         const chatRes = extractTelegramChatWithModernOcr(screenObj, modernRes);
-        if (chatRes.messages.length >= 1) {
+        if (chatRes.messages.length >= 1 || wallpaperScore >= 0.20 || hasChatInputHint) {
           return {
             screenType: 'telegram_chat',
-            ocrEngine: 'rapidocr+winocr',
+            ocrEngine: engineLabel,
+            rotationDeg: screenObj.rotationDeg || 0,
             isPhonePhoto: screenObj.isPhonePhoto,
             wallpaperScore: +wallpaperScore.toFixed(2),
             peerName: chatRes.peerName,
@@ -1683,7 +2136,8 @@ async function analyzeEvidenceImage(imageBuffer) {
 
       return {
         ...parsed,
-        ocrEngine: 'rapidocr+winocr',
+        ocrEngine: engineLabel,
+        rotationDeg: screenObj.rotationDeg || 0,
         isPhonePhoto: screenObj.isPhonePhoto,
         wallpaperScore: +wallpaperScore.toFixed(2),
         lines: fullOcr.lines,
@@ -1725,6 +2179,9 @@ async function analyzeEvidenceImage(imageBuffer) {
         return {
           screenType: 'telegram_chat',
           ocrEngine: 'tesseract-fallback',
+          ocrError: lastModernOcrError || undefined,
+          pythonExe: lastModernPyExe || undefined,
+          rotationDeg: screenObj.rotationDeg || 0,
           isPhonePhoto: screenObj.isPhonePhoto,
           wallpaperScore: +wallpaperScore.toFixed(2),
           peerName: chatRes.peerName,
@@ -1739,6 +2196,9 @@ async function analyzeEvidenceImage(imageBuffer) {
     return {
       ...parsed,
       ocrEngine: 'tesseract-fallback',
+      ocrError: lastModernOcrError || undefined,
+      pythonExe: lastModernPyExe || undefined,
+      rotationDeg: screenObj.rotationDeg || 0,
       isPhonePhoto: screenObj.isPhonePhoto,
       wallpaperScore: +wallpaperScore.toFixed(2),
       lines: fullOcr.lines,
@@ -1748,6 +2208,95 @@ async function analyzeEvidenceImage(imageBuffer) {
   });
 }
 
+/**
+ * Python OCR bileşenlerini ayrı süreçlerde tek tek dener; hangisinin çöktüğünü raporlar.
+ * (Kök neden tespiti için: tarayıcıdan /api/s3/inceleme-analiz/ocr-teshis adresi açılır.)
+ */
+async function diagnoseModernOcr() {
+  const pyExe = resolvePythonExecutable();
+  const stages = [
+    ['python', 'import sys; print(sys.version)'],
+    ['numpy', 'import numpy; print(numpy.__version__)'],
+    ['PIL', 'import PIL; print(PIL.__version__)'],
+    ['onnxruntime', 'import onnxruntime as o; print(o.__version__)'],
+    ['pyclipper', 'import pyclipper; print("ok")'],
+    ['shapely', 'import shapely; print(shapely.__version__)'],
+    ['cv2', 'import cv2; print(cv2.__version__)'],
+    ['rapidocr', 'import rapidocr; print("ok")'],
+    ['winocr', 'import winocr; print("ok")'],
+    ['RapidOCR() başlatma', 'from rapidocr import RapidOCR; RapidOCR(); print("ok")'],
+    [
+      'RapidOCR canlı görüntü okuma',
+      'from PIL import Image, ImageDraw; from rapidocr import RapidOCR; img = Image.new("RGB",(240,70),(255,255,255)); d = ImageDraw.Draw(img); d.text((16,20),"Merhaba Video 123",fill=(0,0,0)); r = RapidOCR()(img); print(list(r.txts) if r and r.txts else "empty")',
+    ],
+    [
+      'modernOcrWorker canlı görüntü testi',
+      `import sys, io, base64; sys.path.insert(0, ${JSON.stringify(__dirname)}); from PIL import Image, ImageDraw; import modernOcrWorker as w; img = Image.new("RGB",(240,70),(255,255,255)); d = ImageDraw.Draw(img); d.text((16,20),"Merhaba Video 123",fill=(0,0,0)); b = io.BytesIO(); img.save(b,"PNG"); eng = w.RapidOCR(); res = w.process_request(eng, {"imageBase64": base64.b64encode(b.getvalue()).decode(), "isChat": True}); print("ok", res.get("winocrLang"), [x.get("text") for x in res.get("boxes",[])])`,
+    ],
+  ];
+  const out = {
+    pythonExe: pyExe,
+    pythonExists: fs.existsSync(pyExe),
+    activeWorkerMode: modernWorkerMode,
+    lastModernOcrError: lastModernOcrError || null,
+    cpu: (os.cpus()[0] || {}).model || '',
+    osRelease: os.release(),
+    stages: [],
+  };
+  const dllNames = ['vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll'];
+  out.dllSizes = {};
+  for (const n of dllNames) {
+    const dir = path.dirname(pyExe);
+    try { out.dllSizes[n] = fs.statSync(path.join(dir, n)).size; } catch { out.dllSizes[n] = null; }
+  }
+
+  for (const [name, code] of stages) {
+    const r = await new Promise((resolve) => {
+      let so = '';
+      let se = '';
+      let done = false;
+      let p;
+      try {
+        p = spawn(pyExe, ['-s', '-c', code], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      } catch (e) {
+        return resolve({ name, ok: false, code: null, err: e.message });
+      }
+      const t = setTimeout(() => {
+        if (!done) { done = true; try { p.kill(); } catch {} resolve({ name, ok: false, code: 'timeout', err: 'Zaman aşımı (90 sn)' }); }
+      }, 90000);
+      p.stdout.on('data', (c) => { so += c; });
+      p.stderr.on('data', (c) => { se += c; });
+      p.on('error', (e) => { if (!done) { done = true; clearTimeout(t); resolve({ name, ok: false, code: null, err: e.message }); } });
+      p.on('close', (c) => {
+        if (done) return;
+        done = true;
+        clearTimeout(t);
+        resolve({ name, ok: c === 0, code: c, out: so.trim().slice(0, 200), err: se.trim().slice(-400) });
+      });
+    });
+    out.stages.push(r);
+  }
+  const firstFail = out.stages.find((s) => !s.ok);
+  out.sonuc = firstFail
+    ? `İLK BAŞARISIZ ADIM: ${firstFail.name} (çıkış kodu: ${firstFail.code})`
+    : 'Tüm adımlar başarılı';
+  return out;
+}
+
+function shutdownModernOcrBridge() {
+  try {
+    if (modernBridge && modernBridge.proc) {
+      modernBridge.alive = false;
+      modernBridge.proc.kill();
+    }
+  } catch {}
+  modernBridge = null;
+  modernBridgeInitPromise = null;
+}
+
 module.exports = {
   analyzeEvidenceImage,
+  shutdownModernOcrBridge,
+  ensureLocalPythonOcr,
+  diagnoseModernOcr,
 };

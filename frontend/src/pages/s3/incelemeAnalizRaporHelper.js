@@ -265,7 +265,7 @@ export async function dosyadanKriterListesiCikar(file) {
   return unique;
 }
 
-// ─── Görsel Boyutunu Okuma Yardımcıları ──────────────────────────────────────
+// ─── Görsel Boyutunu Okuma ve Word / EXIF Yönünü Piksellere İşleme Yardımcıları ─
 function getImageDimensions(dataUrl) {
   return new Promise((resolve) => {
     const img = new Image();
@@ -273,6 +273,137 @@ function getImageDimensions(dataUrl) {
     img.onerror = () => resolve({ width: 0, height: 0 });
     img.src = dataUrl;
   });
+}
+
+function getWordBlipTransform(blipNode) {
+  let rotDeg = 0;
+  let flipH = false;
+  let flipV = false;
+  let extCx = 0;
+  let extCy = 0;
+
+  let cur = blipNode;
+  for (let depth = 0; cur && depth < 8; depth++) {
+    const name = cur.localName || cur.nodeName || "";
+    if (name === "pic" || name === "pic:pic" || name === "drawing" || name === "w:drawing") {
+      const all = Array.from(cur.getElementsByTagName("*"));
+      const xfrm = all.find((el) => (el.localName || el.nodeName) === "xfrm" || el.nodeName === "a:xfrm");
+      if (xfrm) {
+        const rotAttr = xfrm.getAttribute("rot");
+        if (rotAttr) {
+          const rawDeg = ((Math.round(Number(rotAttr) / 60000) % 360) + 360) % 360;
+          if (Math.abs(rawDeg - 90) <= 2) rotDeg = 90;
+          else if (Math.abs(rawDeg - 180) <= 2) rotDeg = 180;
+          else if (Math.abs(rawDeg - 270) <= 2) rotDeg = 270;
+          else if (rawDeg <= 2 || rawDeg >= 358) rotDeg = 0;
+          else rotDeg = rawDeg;
+        }
+        const fh = xfrm.getAttribute("flipH");
+        const fv = xfrm.getAttribute("flipV");
+        flipH = fh === "1" || fh === "true";
+        flipV = fv === "1" || fv === "true";
+
+        const extEl = Array.from(xfrm.childNodes || []).find(
+          (c) => c.nodeType === 1 && ((c.localName || c.nodeName) === "ext" || c.nodeName === "a:ext")
+        );
+        if (extEl) {
+          extCx = Number(extEl.getAttribute("cx")) || 0;
+          extCy = Number(extEl.getAttribute("cy")) || 0;
+        }
+        break;
+      }
+    }
+    cur = cur.parentNode;
+  }
+
+  return { rotDeg, flipH, flipV, extCx, extCy };
+}
+
+async function normalizeExtractedImage(u8, mime = "image/jpeg", wordTransform = null) {
+  const fallbackUrl = `data:${mime};base64,${uint8ToBase64(u8)}`;
+  try {
+    const blob = new Blob([u8], { type: mime });
+    let rotDeg = wordTransform?.rotDeg || 0;
+    const flipH = Boolean(wordTransform?.flipH);
+    const flipV = Boolean(wordTransform?.flipV);
+    const extCx = wordTransform?.extCx || 0;
+    const extCy = wordTransform?.extCy || 0;
+
+    let sourceDrawable = null;
+    let srcW = 0;
+    let srcH = 0;
+
+    if (typeof createImageBitmap === "function") {
+      const bmpExif = await createImageBitmap(blob, { imageOrientation: "from-image" });
+      sourceDrawable = bmpExif;
+      srcW = bmpExif.width;
+      srcH = bmpExif.height;
+
+      // Eğer Word XML kutusu (a:ext) dönmemiş boyutu EXIF'siz ham piksele göre kaydetmiş ve üstüne 90/270 rot vermişse,
+      // tarayıcının EXIF döndürmesi ile Word'ün rot döndürmesinin üst üste binip resmi ters çevirmesini önle:
+      if ((rotDeg === 90 || rotDeg === 270) && extCx > 0 && extCy > 0) {
+        const xmlLandscape = extCx > extCy * 1.05;
+        const xmlPortrait = extCy > extCx * 1.05;
+        const exifLandscape = srcW > srcH * 1.05;
+        const exifPortrait = srcH > srcW * 1.05;
+        if ((xmlLandscape && exifPortrait) || (xmlPortrait && exifLandscape)) {
+          try {
+            const bmpRaw = await createImageBitmap(blob, { imageOrientation: "none" });
+            const rawLandscape = bmpRaw.width > bmpRaw.height * 1.05;
+            const rawPortrait = bmpRaw.height > bmpRaw.width * 1.05;
+            if ((xmlLandscape && rawLandscape) || (xmlPortrait && rawPortrait)) {
+              bmpExif.close?.();
+              sourceDrawable = bmpRaw;
+              srcW = bmpRaw.width;
+              srcH = bmpRaw.height;
+            } else {
+              bmpRaw.close?.();
+            }
+          } catch {}
+        }
+      }
+    } else {
+      const img = await new Promise((resolve, reject) => {
+        const im = new Image();
+        im.onload = () => resolve(im);
+        im.onerror = reject;
+        im.src = fallbackUrl;
+      });
+      sourceDrawable = img;
+      srcW = img.naturalWidth || img.width;
+      srcH = img.naturalHeight || img.height;
+    }
+
+    if (!srcW || !srcH) {
+      const dims = await getImageDimensions(fallbackUrl);
+      return { dataUrl: fallbackUrl, width: dims.width, height: dims.height };
+    }
+
+    const swap = rotDeg === 90 || rotDeg === 270;
+    const outW = swap ? srcH : srcW;
+    const outH = swap ? srcW : srcH;
+
+    const canvas = document.createElement("canvas");
+    canvas.width = outW;
+    canvas.height = outH;
+    const ctx = canvas.getContext("2d");
+    ctx.translate(outW / 2, outH / 2);
+    if (rotDeg) {
+      ctx.rotate((rotDeg * Math.PI) / 180);
+    }
+    if (flipH || flipV) {
+      ctx.scale(flipH ? -1 : 1, flipV ? -1 : 1);
+    }
+    ctx.drawImage(sourceDrawable, -srcW / 2, -srcH / 2);
+    sourceDrawable.close?.();
+
+    const outMime = mime === "image/png" ? "image/png" : "image/jpeg";
+    const normalizedUrl = canvas.toDataURL(outMime, 0.92);
+    return { dataUrl: normalizedUrl, width: outW, height: outH };
+  } catch {
+    const dims = await getImageDimensions(fallbackUrl);
+    return { dataUrl: fallbackUrl, width: dims.width, height: dims.height };
+  }
 }
 
 function uint8ToBase64(u8) {
@@ -437,8 +568,10 @@ async function extractFromDocx(file, reportMeta, evidenceItems, textNotes, onPro
 
         const ext = mediaPath.split(".").pop()?.toLowerCase() || "jpeg";
         const mime = ext === "png" ? "image/png" : ext === "webp" ? "image/webp" : "image/jpeg";
-        const dataUrl = `data:${mime};base64,${uint8ToBase64(u8)}`;
-        const dims = await getImageDimensions(dataUrl);
+        const wordTransform = getWordBlipTransform(bl);
+        const norm = await normalizeExtractedImage(u8, mime, wordTransform);
+        const dataUrl = norm.dataUrl;
+        const dims = { width: norm.width, height: norm.height };
         if (dims.width > 0 && (dims.width < 160 || dims.height < 160)) continue;
 
         const item = {
@@ -502,8 +635,10 @@ async function extractFromDocx(file, reportMeta, evidenceItems, textNotes, onPro
         if (u8.byteLength < 6500) continue;
         const ext = mediaPath.split(".").pop()?.toLowerCase() || "jpeg";
         const mime = ext === "png" ? "image/png" : "image/jpeg";
-        const dataUrl = `data:${mime};base64,${uint8ToBase64(u8)}`;
-        const dims = await getImageDimensions(dataUrl);
+        const wordTransform = getWordBlipTransform(bl);
+        const norm = await normalizeExtractedImage(u8, mime, wordTransform);
+        const dataUrl = norm.dataUrl;
+        const dims = { width: norm.width, height: norm.height };
         if (dims.width > 0 && (dims.width < 160 || dims.height < 160)) continue;
 
         const item = {
@@ -678,8 +813,9 @@ async function extractFromExcel(file, reportMeta, evidenceItems, textNotes, onPr
       const u8 = new Uint8Array(m.buffer);
       const ext = String(m.extension || "jpeg").toLowerCase();
       const mime = ext === "png" ? "image/png" : "image/jpeg";
-      const dataUrl = `data:${mime};base64,${uint8ToBase64(u8)}`;
-      const dims = await getImageDimensions(dataUrl);
+      const norm = await normalizeExtractedImage(u8, mime, null);
+      const dataUrl = norm.dataUrl;
+      const dims = { width: norm.width, height: norm.height };
       evidenceItems.push({
         id: `ev_${Date.now()}_${evidenceItems.length + 1}_${mi}`,
         index: evidenceItems.length + 1,
@@ -706,13 +842,12 @@ async function extractFromExcel(file, reportMeta, evidenceItems, textNotes, onPr
 
 // ─── 4. Doğrudan Görsel (.jpg/.png/.webp) Okuyucu ────────────────────────────
 async function extractFromDirectImage(file, evidenceItems) {
-  const dataUrl = await new Promise((resolve, reject) => {
-    const fr = new FileReader();
-    fr.onload = () => resolve(String(fr.result || ""));
-    fr.onerror = reject;
-    fr.readAsDataURL(file);
-  });
-  const dims = await getImageDimensions(dataUrl);
+  const ab = await file.arrayBuffer();
+  const u8 = new Uint8Array(ab);
+  const mime = file.type && file.type.startsWith("image/") ? file.type : "image/jpeg";
+  const norm = await normalizeExtractedImage(u8, mime, null);
+  const dataUrl = norm.dataUrl;
+  const dims = { width: norm.width, height: norm.height };
   evidenceItems.push({
     id: `ev_${Date.now()}_${evidenceItems.length + 1}_${Math.random().toString(36).slice(2, 6)}`,
     index: evidenceItems.length + 1,
@@ -878,7 +1013,7 @@ export async function wordAnalizRaporuIndir({
       spacing: { before: 140, after: 200 },
       children: [
         new TextRun({
-          text: "İNCELEME VE ANALİZ RAPORU",
+          text: "İMAJ İNCELEME RAPORU",
           bold: true,
           size: 26,
           font: "Times New Roman",

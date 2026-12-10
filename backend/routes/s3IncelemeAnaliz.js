@@ -5,7 +5,7 @@
  */
 const http = require('http');
 const multer = require('multer');
-const { analyzeEvidenceImage } = require('../services/telegramChatOcr');
+const { analyzeEvidenceImage, diagnoseModernOcr } = require('../services/telegramChatOcr');
 
 const uploadMem = multer({
   storage: multer.memoryStorage(),
@@ -62,6 +62,17 @@ function callLocalOllamaJson(prompt, timeoutMs = 18000) {
 }
 
 module.exports = function registerS3IncelemeAnalizRoutes(app) {
+  // OCR motoru teşhisi: tarayıcıdan /api/s3/inceleme-analiz/ocr-teshis açılır
+  app.get('/api/s3/inceleme-analiz/ocr-teshis', async (req, res) => {
+    try {
+      const result = await diagnoseModernOcr();
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      return res.send(JSON.stringify(result, null, 2));
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err?.message || 'Teşhis hatası' });
+    }
+  });
+
   app.post('/api/s3/inceleme-analiz/ocr-image', uploadMem.single('image'), async (req, res) => {
     try {
       let buf = null;

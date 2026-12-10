@@ -38,7 +38,9 @@ ocr_output*.txt
 list.txt
 scratch_*
 
-# Yerel Yapay Zeka (Ollama ve Modeller)
+# Yerel Yapay Zeka (Ollama ve Modeller) & Taşınabilir Python OCR
+backend/python_ocr/
+python_ocr/
 .ollama/
 ollama/
 ollama_models/

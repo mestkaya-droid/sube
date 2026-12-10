@@ -2607,8 +2607,13 @@ app.post('/api/system/update-app', (req, res, next) => {
             }
         } catch (_) {}
 
+        // Açık Python OCR işçisi varsa dosya kilidi bırakması için kapat
+        try {
+            require('./backend/services/telegramChatOcr').shutdownModernOcrBridge();
+        } catch (_) {}
+
         // Zip'i kök dizine çıkart (üzerine yaz)
-        execSync('tar -xf uploaded_update.zip', { cwd: __dirname });
+        execSync('tar -xf uploaded_update.zip', { cwd: __dirname, maxBuffer: 64 * 1024 * 1024 });
 
         try { staticGzipCache.clear(); } catch (_) {}
         try { fs.unlinkSync(zipPath); } catch (_) {}
@@ -2630,6 +2635,11 @@ app.post('/api/system/update-app', (req, res, next) => {
         // Güncelleme uygulandıktan sonra hemen Resen <-> İstihbarat/Evrak bağlarını senkronize et
         try {
             syncAllLinkedResenRecords();
+        } catch (_) {}
+
+        // Taşınabilir Python OCR ortamını %LOCALAPPDATA%\Python altına arka planda kur
+        try {
+            require('./backend/services/telegramChatOcr').ensureLocalPythonOcr();
         } catch (_) {}
 
         res.json({ success: true, version: appVersion, previousBootId: SERVER_BOOT_ID });
@@ -3061,6 +3071,10 @@ const keyPath = path.join(__dirname, 'backend', 'key.pem');
     } catch (_) {}
 
     server.listen(PORT, '0.0.0.0', () => {
+        // Taşınabilir Python OCR ortamı varsa %LOCALAPPDATA%\Python altına arka planda hazırla
+        try {
+            require('./backend/services/telegramChatOcr').ensureLocalPythonOcr();
+        } catch (_) {}
         console.log(`\n========================================`);
         console.log(`  Sube Yonetim Sistemi - AKTIF (HTTPS)`);
         console.log(`========================================`);
